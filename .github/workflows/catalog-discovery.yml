@@ -136,10 +136,16 @@ jobs:
             else
               commit --allow-empty -m "chore(catalog): report discovery trust alerts"
             fi
+            # checkout does not persist credentials, so authenticate only this push.
+            basic="$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+            echo "::add-mask::$basic"
+            push() {
+              git -c "http.https://github.com/.extraheader=AUTHORIZATION: basic $basic" push "$@"
+            }
             if [ -n "$pr_head" ]; then
-              git push --force-with-lease="refs/heads/$branch:$pr_head" -u origin "$branch"
+              push --force-with-lease="refs/heads/$branch:$pr_head" origin "$branch"
             else
-              git push --force-with-lease -u origin "$branch"
+              push --force-with-lease origin "$branch"
             fi
           fi
 
