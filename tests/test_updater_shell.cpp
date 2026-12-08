@@ -202,6 +202,8 @@ void test_recovery_block_and_unverified_disclosure() {
     (void)ctrl.step(pa, exit_req);
     assert(ctrl.view().modal == kaiupdater::ModalKind::Error);
     assert(worker.installed_indices.empty());
+    assert(ctrl.view().modal_body.find("Details: corrupt journal") != std::string::npos);
+    assert(ctrl.view().modal_body.find("journal.json or state.json") != std::string::npos);
 
     (void)ctrl.step(kaiupdater::InputSnapshot{}, exit_req);
     (void)ctrl.step(pb, exit_req);

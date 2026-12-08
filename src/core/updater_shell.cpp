@@ -205,6 +205,7 @@ bool UpdaterController::handle_worker_events() {
                 view_.banner = ev.text.empty() ? "Press X to check for updates" : ev.text;
             }
             if (view_.recovery_required) {
+                recovery_detail_ = ev.text;
                 view_.modal = ModalKind::Error;
                 view_.modal_title = "Recovery Required";
                 view_.modal_body = ev.text +
@@ -252,6 +253,7 @@ bool UpdaterController::handle_worker_events() {
             apply_app_update(ev.index, ev.single_app);
             if (ev.recovery_required) {
                 view_.recovery_required = true;
+                if (!ev.text.empty()) recovery_detail_ = ev.text;
             }
             if (!ev.ok && !ev.cancelled && !ev.text.empty()) {
                 view_.modal = ModalKind::Error;
@@ -520,8 +522,7 @@ void UpdaterController::open_primary_action() {
     if (view_.recovery_required) {
         view_.modal = ModalKind::Error;
         view_.modal_title = "Recovery Required";
-        view_.modal_body = "Installs are blocked because a previous update didn't finish cleanly. "
-                           "Restart KaiUpdater to retry recovery.";
+        view_.modal_body = recovery_blocked_body("Installs");
         return;
     }
     if (!can_install_app(app)) {
@@ -554,15 +555,25 @@ void UpdaterController::open_primary_action() {
         (app.binding && app.binding->source_kind == SourceKind::CatalogPackage && app.freshness == ReleaseFreshness::StaleCache)) {
         view_.modal_body += "\nWARNING: Catalog metadata freshness could not be verified.";
     }
-    if (app.has_cryptographic_verification) view_.modal_body += "\nThe download will be checked against the publisher's checksum.";
+    if (app.has_cryptographic_verification) view_.modal_body += "\nThe download will be checked against a known SHA-256 checksum.";
+}
+
+std::string UpdaterController::recovery_blocked_body(std::string_view blocked) const {
+    constexpr std::string_view kPrefix = "Recovery needed: ";
+    std::string detail = recovery_detail_;
+    if (detail.starts_with(kPrefix)) detail.erase(0, kPrefix.size());
+    std::string body = std::string(blocked) + " are blocked because a previous update didn't finish cleanly.";
+    if (!detail.empty()) body += "\nDetails: " + detail;
+    body += "\nRestart KaiUpdater to retry recovery. If it is still blocked, journal.json or state.json in "
+            "sdmc:/config/kaiupdater/ may be damaged; check them and the files in sdmc:/config/kaiupdater/tmp/.";
+    return body;
 }
 
 void UpdaterController::open_batch_confirm() {
     if (view_.recovery_required) {
         view_.modal = ModalKind::Error;
         view_.modal_title = "Recovery Required";
-        view_.modal_body = "Batch updates are blocked because a previous update didn't finish cleanly. "
-                           "Restart KaiUpdater to retry recovery.";
+        view_.modal_body = recovery_blocked_body("Batch updates");
         return;
     }
     const auto indices = select_batch_update_indices(raw_apps_);

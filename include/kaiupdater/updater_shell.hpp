@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "kaiupdater/platform_services.hpp"
@@ -80,6 +81,7 @@ private:
     void close_modal();
     void open_primary_action();
     void open_batch_confirm();
+    [[nodiscard]] std::string recovery_blocked_body(std::string_view blocked) const;
     void open_notes_modal();
     void open_diagnostics();
     void render_diagnostics_modal();
@@ -96,6 +98,7 @@ private:
     std::optional<std::size_t> keyboard_bind_index_;
     std::size_t candidate_index_ = 0;
     std::optional<std::size_t> notes_index_;
+    std::string recovery_detail_;
 
     bool suppress_until_release_ = false;
     bool prev_a_ = false;
