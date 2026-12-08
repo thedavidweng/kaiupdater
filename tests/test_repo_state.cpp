@@ -231,7 +231,7 @@ void test_update_resolution_edge_cases() {
     const auto st_unverified = kaiupdater::resolve_app_status(local, fetch);
     assert(st_unverified.status == kaiupdater::UpdateStatus::UpdateAvailable);
     assert(!st_unverified.has_cryptographic_verification);
-    assert(st_unverified.status_detail.find("local hash only") != std::string::npos);
+    assert(st_unverified.status_detail.find("no publisher checksum") != std::string::npos);
 
     // 4. A verified custom release still uses a best-effort GitHub tag hint
     rel.assets[0].sha256_digest = std::string(64, 'c');
