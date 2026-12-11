@@ -633,7 +633,7 @@ void test_custom_source_management_with_local_hash_only() {
     assert(definitions.load(sd.config("custom_repos.json"), error));
     assert(definitions.entries.at({target, "team/custom"}).asset == "Custom-ja.NRO");
     assert(view.rows.front().local_hash_only && !view.rows.front().has_cryptographic_verification);
-    assert(view.rows.front().status_detail.find("local hash only") != std::string::npos);
+    assert(view.rows.front().status_detail.find("no publisher checksum") != std::string::npos);
     ui.press({.y_held = true});
     assert(view.modal_title == "No Eligible Batch Updates");
     assert(http.downloads.empty() && !fs::exists(sd.root / target));
