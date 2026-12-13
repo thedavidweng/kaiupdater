@@ -7,6 +7,7 @@
 #include <thread>
 
 #include "kaiupdater/async_worker.hpp"
+#include "kaiupdater/fs_utils.hpp"
 #include "kaiupdater/sha256.hpp"
 #include "kaiupdater/updater_shell.hpp"
 
@@ -153,6 +154,106 @@ const ManagedAppStatus& app(const WorkerEvent& event, std::string_view target) {
 
 std::size_t index_of(const WorkerEvent& event, std::string_view target) {
     return static_cast<std::size_t>(&app(event, target) - event.apps.data());
+}
+
+
+Bytes nro_with_icon(std::string_view version, std::string_view title = "Starship", std::string_view author = "Port Team") {
+    auto bytes = nro(version, title, author);
+    constexpr std::size_t aset = 0x200;
+    const std::size_t icon_off = 0x38 + 0x4000;
+    const std::size_t icon_sz = 2048;
+    const auto write64 = [&](std::size_t offset, std::uint64_t value) {
+        for (unsigned i = 0; i < 8; ++i) bytes[offset + i] = static_cast<std::uint8_t>(value >> (i * 8));
+    };
+    bytes.resize(aset + icon_off + icon_sz, 0);
+    write64(aset + 8, icon_off);
+    write64(aset + 16, icon_sz);
+    for (std::size_t i = 0; i < icon_sz; ++i) bytes[aset + icon_off + i] = static_cast<std::uint8_t>(i * 7 + 3);
+    return bytes;
+}
+
+void test_icon_cache_hit_and_invalidation() {
+    Scratch sd;
+    const auto target = std::string("switch/iconned/iconned.nro");
+    auto bytes = nro_with_icon("1.0");
+    put(sd.root / target, bytes);
+    Http http;
+    std::atomic<int> decodes{0};
+    auto decoder = [&](const std::vector<std::uint8_t>& jpeg) {
+        decodes.fetch_add(1);
+        auto icon = std::make_shared<DecodedIcon>();
+        icon->width = 256;
+        icon->height = 256;
+        icon->rgba.assign(jpeg.begin(), jpeg.end());
+        return std::shared_ptr<const DecodedIcon>(icon);
+    };
+    AsyncWorker worker(http, sd.root, decoder);
+    worker.start_load_inventory();
+    auto event = await(worker, Kind::InventoryLoaded);
+    const auto icons_index = index_of(event, target);
+    assert(event.icons.size() == event.apps.size() && event.icons[icons_index] != nullptr);
+    const int first = decodes.load();
+    assert(first == 1);
+
+    worker.start_load_inventory();
+    event = await(worker, Kind::InventoryLoaded);
+    assert(decodes.load() == first);
+    assert(event.icons[index_of(event, target)] != nullptr);
+
+    auto mutated = nro_with_icon("1.1");
+    mutated.back() ^= 0xff;
+    put(sd.root / target, mutated);
+    fs::last_write_time(sd.root / target, fs::file_time_type::clock::now() + std::chrono::seconds(30));
+    worker.start_load_inventory();
+    event = await(worker, Kind::InventoryLoaded);
+    assert(decodes.load() == first + 1);
+    assert(event.icons[index_of(event, target)] != nullptr);
+}
+
+void test_clean_rebuild_skips_hash_and_binding_writes() {
+    Scratch sd;
+    const auto target = std::string("switch/exact-a.nro");
+    const auto target_b = std::string("switch/exact-b.nro");
+    const auto local_a = nro("1.0", "Alpha", "Dev");
+    const auto local_b = nro("1.0", "Beta", "Dev");
+    put(sd.root / target, local_a);
+    put(sd.root / target_b, local_b);
+    Package pkg_a{"alpha", "team/alpha", 41, sha256_hex(local_a), local_a.size(), "1.0"};
+    Package pkg_b{"beta", "team/beta", 42, sha256_hex(local_b), local_b.size(), "1.0"};
+    Http http;
+    http.snapshot = catalog({pkg_a, pkg_b});
+    AsyncWorker worker(http, sd.root);
+    worker.start_load_inventory();
+    assert(await(worker, Kind::InventoryLoaded).ok);
+    worker.start_check_all(false);
+    auto event = await(worker, Kind::CheckFinished);
+    assert(app(event, target).binding && app(event, target_b).binding);
+
+    std::string error;
+    SourceBindingStore persisted;
+    assert(persisted.load(sd.config("bindings.json"), error));
+    assert(persisted.entries.contains(target) && persisted.entries.contains(target_b));
+    assert(persisted.entries.at(target).package_id == "alpha" && persisted.entries.at(target_b).package_id == "beta");
+
+    const auto hashes = sd.config("local_hashes.json");
+    const auto bindings = sd.config("bindings.json");
+    assert(fs::exists(hashes) && fs::exists(bindings));
+    const auto sentinel = fs::file_time_type::clock::now() - std::chrono::hours(2);
+    fs::last_write_time(hashes, sentinel);
+    fs::last_write_time(bindings, sentinel);
+
+    worker.start_load_inventory();
+    event = await(worker, Kind::InventoryLoaded);
+    assert(event.ok);
+    assert(fs::last_write_time(hashes) == sentinel);
+    assert(fs::last_write_time(bindings) == sentinel);
+
+    put(sd.root / target, nro("1.1", "Alpha", "Dev"));
+    fs::last_write_time(sd.root / target, fs::file_time_type::clock::now() + std::chrono::seconds(30));
+    worker.start_load_inventory();
+    event = await(worker, Kind::InventoryLoaded);
+    assert(event.ok);
+    assert(fs::last_write_time(hashes) != sentinel);
 }
 
 void test_discovery_and_hash_cache() {
@@ -1215,4 +1316,6 @@ int main() {
     test_custom_source_management_with_local_hash_only();
     test_catalog_release_notes_revalidate_on_reopen();
     test_competing_forks_identical_nacp_external_replacement();
+    test_icon_cache_hit_and_invalidation();
+    test_clean_rebuild_skips_hash_and_binding_writes();
 }
