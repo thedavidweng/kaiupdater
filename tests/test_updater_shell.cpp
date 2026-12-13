@@ -176,7 +176,7 @@ void test_recovery_block_and_unverified_disclosure() {
     inv.kind = kaiupdater::WorkerEvent::Kind::InventoryLoaded;
     inv.ok = true;
     inv.recovery_required = true;
-    inv.text = "RECOVERY REQUIRED: corrupt journal";
+    inv.text = "Recovery needed: corrupt journal";
     inv.apps = {
         make_item("VerifiedApp", "0.1.0", "v0.2.0", kaiupdater::UpdateStatus::UpdateAvailable, false, true),
         make_item("UnverifiedApp", "0.1.0", "v0.2.0", kaiupdater::UpdateStatus::UpdateAvailable, false, false),
@@ -202,6 +202,8 @@ void test_recovery_block_and_unverified_disclosure() {
     (void)ctrl.step(pa, exit_req);
     assert(ctrl.view().modal == kaiupdater::ModalKind::Error);
     assert(worker.installed_indices.empty());
+    assert(ctrl.view().modal_body.find("Details: corrupt journal") != std::string::npos);
+    assert(ctrl.view().modal_body.find("journal.json or state.json") != std::string::npos);
 
     (void)ctrl.step(kaiupdater::InputSnapshot{}, exit_req);
     (void)ctrl.step(pb, exit_req);

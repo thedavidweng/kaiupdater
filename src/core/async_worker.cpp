@@ -220,7 +220,7 @@ bool AsyncWorker::load_sources(std::string& error) {
     std::error_code ec;
     const auto legacy = config_path("repos.json");
     if (!std::filesystem::exists(legacy, ec)) {
-        if (ec) error = "Failed probing repos.json: " + ec.message();
+        if (ec) error = "Couldn't read your saved app sources: " + ec.message();
         return !ec;
     }
 
@@ -342,7 +342,7 @@ void AsyncWorker::handle_load_inventory() {
         icons_.clear();
     }
     std::string banner = !sources_loaded_ ? error : recovery.summary;
-    if (recovery_required_) banner = "RECOVERY REQUIRED: " + (state_error.empty() ? recovery.error : state_error);
+    if (recovery_required_) banner = "Recovery needed: " + (state_error.empty() ? recovery.error : state_error);
     publish_inventory(WorkerEvent::Kind::InventoryLoaded, sources_loaded_, std::move(banner));
 }
 
@@ -457,12 +457,12 @@ ManagedAppStatus AsyncWorker::plan_app(const LocalInventoryItem& local, bool che
     } else if (local.installed && (!local.nro.valid_nro || local.disk_sha256.empty() ||
                                     local.nro.platform != NroPlatformTarget::Switch2)) {
         app.catalog_status = CatalogAppStatus::UnsupportedPackageOrAsset;
-        app.status_detail = local.disk_sha256.empty() ? "Unable to hash local NRO" :
+        app.status_detail = local.disk_sha256.empty() ? "Couldn't read this app file." :
             !local.nro.valid_nro ? local.nro.error : "Local NRO does not target Switch 2";
     } else if (local.installed && !local.nro.valid_nacp) {
         app.catalog_status = binding ? CatalogAppStatus::UnsupportedPackageOrAsset : CatalogAppStatus::Unidentified;
-        app.status_detail = binding ? "No readable NACP identity." :
-            "No readable NACP identity. Press A to bind a source.";
+        app.status_detail = binding ? "This app has no name or version info." :
+            "This app has no name or version info. Press A to bind a source.";
     } else if (identified.identity_conflict || (!binding && !identified.candidates.empty()) ||
                (binding && !binding->confirmed)) {
         app.catalog_status = CatalogAppStatus::SourceConfirmationRequired;
