@@ -16,6 +16,7 @@
 #include "kaiupdater/async_worker.hpp"
 #include "kaiupdater/installer.hpp"
 #include "kaiupdater/sha256.hpp"
+#include "kaiupdater/transaction_journal.hpp"
 #include "kaiupdater/zip_nro_extractor.hpp"
 
 namespace {
@@ -186,6 +187,7 @@ void test_write_ahead_fault_boundaries_and_idempotent_recovery() {
         bool expect_recovery_needed;
     };
     const FaultCase cases[] = {
+        {kaiupdater::InstallFaultPoint::None, true, false},
         {kaiupdater::InstallFaultPoint::BeforePreparedJournal, false, false},
         {kaiupdater::InstallFaultPoint::AfterPreparedBeforeBackup, false, true},
         {kaiupdater::InstallFaultPoint::AfterBackupBeforePromotingJournal, false, true},
@@ -206,7 +208,11 @@ void test_write_ahead_fault_boundaries_and_idempotent_recovery() {
 
         const auto fres = installer.install_nro(
             status, gh, kaiupdater::AppConfig{}, state, state_path, nullptr, nullptr, 1000, tc.fault);
-        assert(!fres.ok);
+        if (tc.fault == kaiupdater::InstallFaultPoint::None) {
+            assert(fres.ok);
+        } else {
+            assert(!fres.ok);
+        }
         if (tc.expect_recovery_needed) {
             assert(fres.recovery_required);
             assert(installer.has_unresolved_journal());
@@ -465,6 +471,82 @@ std::string read_text(const std::filesystem::path& path) {
     std::string err;
     assert(kaiupdater::read_file_bounded(path, 1024u * 1024u, text, err));
     return text;
+}
+
+void test_transaction_journal_round_trip_and_strict_rejection() {
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "kaiupdater_test_journal_module";
+    std::filesystem::remove_all(tmp);
+    const std::filesystem::path jpath = tmp / "journal.json";
+
+    kaiupdater::TransactionJournal journal;
+    journal.tx_id = "0123456789abcdef";
+    journal.phase = kaiupdater::JournalPhase::Promoted;
+    journal.package_id = "com.example.demo";
+    journal.github_repo_id = 42;
+    journal.nacp_version = "1.2.3";
+    journal.repo = "owner/demo";
+    journal.canonical_target_rel = "switch/Demo/Demo.nro";
+    journal.staged_rel = kaiupdater::transaction_stage_rel(journal.tx_id);
+    journal.backup_rel = kaiupdater::transaction_backup_rel(journal.tx_id);
+    journal.original_existed = true;
+    journal.original_sha256 = std::string(64, 'a');
+    journal.staged_sha256 = std::string(64, 'b');
+    journal.staged_size = 4096;
+    journal.release_id = 7;
+    journal.release_tag = "v1.2.3";
+    journal.asset_id = 9;
+    journal.asset_name = "Demo.nro";
+    journal.installed_at = 1234567;
+
+    std::string err;
+    assert(kaiupdater::write_journal(jpath, journal, err));
+    kaiupdater::TransactionJournal round_trip;
+    assert(kaiupdater::read_journal_strict(jpath, "switch/kaiupdater/kaiupdater.nro", round_trip, err));
+    assert(round_trip.tx_id == journal.tx_id);
+    assert(round_trip.phase == journal.phase);
+    assert(round_trip.canonical_target_rel == journal.canonical_target_rel);
+    assert(round_trip.staged_rel == journal.staged_rel);
+    assert(round_trip.backup_rel == journal.backup_rel);
+    assert(round_trip.original_existed == journal.original_existed);
+    assert(round_trip.original_sha256 == journal.original_sha256);
+    assert(round_trip.staged_sha256 == journal.staged_sha256);
+    assert(round_trip.staged_size == journal.staged_size);
+    assert(round_trip.release_id == journal.release_id);
+    assert(round_trip.release_tag == journal.release_tag);
+    assert(round_trip.asset_id == journal.asset_id);
+    assert(round_trip.asset_name == journal.asset_name);
+    assert(round_trip.installed_at == journal.installed_at);
+    assert(kaiupdater::journal_has_phase(jpath, "switch/kaiupdater/kaiupdater.nro", kaiupdater::JournalPhase::Promoted));
+    assert(!kaiupdater::journal_has_phase(jpath, "switch/kaiupdater/kaiupdater.nro", kaiupdater::JournalPhase::Committed));
+
+    const std::string valid_text = read_text(jpath);
+    const auto expect_rejected = [&](std::string text) {
+        write_text(jpath, text);
+        kaiupdater::TransactionJournal rejected;
+        err.clear();
+        assert(!kaiupdater::read_journal_strict(jpath, "switch/kaiupdater/kaiupdater.nro", rejected, err));
+        assert(!err.empty());
+    };
+    auto replace_once = [](std::string text, const std::string& from, const std::string& to) {
+        const std::size_t pos = text.find(from);
+        assert(pos != std::string::npos);
+        text.replace(pos, from.size(), to);
+        return text;
+    };
+    expect_rejected(replace_once(valid_text, "\"promoted\"", "\"laundering\""));
+    expect_rejected(replace_once(valid_text, journal.tx_id, "not a valid tx"));
+    expect_rejected(replace_once(valid_text, journal.staged_rel, "config/kaiupdater/tmp/other_stage.part"));
+    expect_rejected(replace_once(valid_text, journal.canonical_target_rel, "switch/kaiupdater/kaiupdater.nro"));
+    expect_rejected(replace_once(valid_text, journal.staged_sha256, std::string(64, 'z')));
+    expect_rejected("{");
+
+    write_text(jpath, valid_text);
+    err.clear();
+    assert(kaiupdater::remove_transaction_artifact(jpath, "journal.json", err));
+    assert(!std::filesystem::exists(jpath));
+    assert(!std::filesystem::exists(std::filesystem::path(jpath.string() + ".prev")));
+    assert(!std::filesystem::exists(std::filesystem::path(jpath.string() + ".tmp")));
+    std::filesystem::remove_all(tmp);
 }
 
 void test_metadata_reconcile_and_state_preservation() {
@@ -1592,6 +1674,7 @@ int main(int argc, char** argv) {
         return extract_zip_cli(argc, argv);
     }
     test_write_ahead_fault_boundaries_and_idempotent_recovery();
+    test_transaction_journal_round_trip_and_strict_rejection();
     test_fs_fault_hooks_and_corrupt_journal();
     test_safety_rejections_and_cancellation();
     test_metadata_reconcile_and_state_preservation();
