@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import io
 import json
+import os
 import struct
 import sys
+import tempfile
+import threading
+import time
 import unittest
+import zipfile
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -13,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.catalog.discover import (  # noqa: E402
+    GitHubHttpProvider,
     ReleaseAsset,
     ReleaseSummary,
     RepoMetadata,
@@ -106,6 +113,38 @@ class FakeProvider:
         if len(blob) > limit:
             raise AssertionError("download over limit")
         dest.write_bytes(blob)
+
+
+class CountingProvider(FakeProvider):
+    def __init__(self, latency: float = 0.0) -> None:
+        super().__init__()
+        self.latency = latency
+        self.calls: dict[tuple[str, object], int] = {}
+        self.download_calls: dict[str, int] = {}
+        self._lock = threading.Lock()
+
+    def _count(self, kind: str, key: object) -> None:
+        with self._lock:
+            self.calls[(kind, key)] = self.calls.get((kind, key), 0) + 1
+        if self.latency:
+            time.sleep(self.latency)
+
+    def repo_by_slug(self, owner: str, repo: str) -> RepoMetadata | None:
+        self._count("slug", f"{owner}/{repo}".lower())
+        return super().repo_by_slug(owner, repo)
+
+    def repo_by_id(self, github_repo_id: int) -> RepoMetadata | None:
+        self._count("id", github_repo_id)
+        return super().repo_by_id(github_repo_id)
+
+    def releases(self, owner: str, repo: str) -> list[ReleaseSummary]:
+        self._count("releases", f"{owner}/{repo}".lower())
+        return super().releases(owner, repo)
+
+    def download(self, url: str, dest: Path, limit: int) -> None:
+        with self._lock:
+            self.download_calls[url] = self.download_calls.get(url, 0) + 1
+        super().download(url, dest, limit)
 
 
 def _asset(name: str, url: str = "https://github.com/example/app/releases/download/v1/app.nro") -> ReleaseAsset:
@@ -314,6 +353,180 @@ class InspectTests(unittest.TestCase):
         )
         self.assertEqual(document["sources"], [])
         self.assertTrue(report.skipped)
+
+
+class ApiCallOptimizationTests(unittest.TestCase):
+    def test_unchanged_repos_skip_repo_id_lookup_without_changing_warnings(self) -> None:
+        provider = CountingProvider()
+        provider.add(1, "Example/Current")
+        provider.add(2, "new-org/renamed-app")
+        provider.repos["old-org/hijacked-app"] = RepoMetadata(
+            99,
+            "old-org/hijacked-app",
+            "https://github.com/old-org/hijacked-app",
+            False,
+            False,
+        )
+        provider.add(4, "Example/Archived", archived=True)
+
+        _document, report = discover(
+            sources=_sources(
+                _source("current", 1, "Example/Current"),
+                _source("renamed-app", 2, "old-org/old-app"),
+                _source("hijacked-app", 3, "old-org/hijacked-app"),
+                _source("archived", 4, "Example/Archived"),
+            ),
+            overrides=_overrides(),
+            markdown="",
+            provider=provider,
+        )
+
+        self.assertEqual(provider.calls.get(("slug", "example/current")), 1)
+        self.assertIsNone(provider.calls.get(("id", 1)))
+        self.assertEqual(provider.calls.get(("slug", "old-org/old-app")), 1)
+        self.assertEqual(provider.calls.get(("id", 2)), 1)
+        self.assertEqual(provider.calls.get(("slug", "old-org/hijacked-app")), 1)
+        self.assertEqual(provider.calls.get(("id", 3)), 1)
+        self.assertEqual(provider.calls.get(("slug", "example/archived")), 1)
+        self.assertIsNone(provider.calls.get(("id", 4)))
+
+        self.assertEqual(len(report.proposed_renames), 1)
+        self.assertEqual(report.proposed_renames[0]["to_repo_slug"], "new-org/renamed-app")
+        self.assertEqual(len(report.trust_alerts), 1)
+        self.assertEqual(report.trust_alerts[0]["kind"], "repo_id_mismatch")
+        reasons = [item["reason"] for item in report.warnings]
+        self.assertIn("repository is missing or inaccessible; source kept for human review", reasons)
+        self.assertIn("repository is archived; source kept for human review", reasons)
+
+
+class AssetCacheTests(unittest.TestCase):
+    def test_single_nro_zip_is_downloaded_once_across_partition_and_inspect(self) -> None:
+        blob_io = io.BytesIO()
+        with zipfile.ZipFile(blob_io, "w") as archive:
+            archive.writestr("switch/cached/cached.nro", _nro_bytes())
+        blob = blob_io.getvalue()
+        url = "https://github.com/example/cached/releases/download/v1/cached.zip"
+
+        class CachedProvider(GitHubHttpProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.downloads = 0
+                self._download_lock = threading.Lock()
+
+            def repo_by_slug(self, owner: str, repo: str) -> RepoMetadata | None:
+                return RepoMetadata(7, "example/cached", "https://github.com/example/cached", False, False)
+
+            def releases(self, owner: str, repo: str) -> list[ReleaseSummary]:
+                return [_release(_asset("cached.zip", url))]
+
+            def _download_uncached(self, download_url: str, dest: Path, limit: int) -> None:
+                with self._download_lock:
+                    self.downloads += 1
+                self.assert_less_equal(len(blob), limit)
+                dest.write_bytes(blob)
+
+            def assert_less_equal(self, left: int, right: int) -> None:
+                if left > right:
+                    raise AssertionError("download over limit")
+
+        markdown = """
+| Name | Open Source | Type |
+|---|---|---|
+| Cached | [Yes](https://github.com/example/cached) | Application |
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            inspector = Path(directory) / "nro-inspect"
+            inspector.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json\n"
+                "print(json.dumps({'valid_nro': True, 'platform': 'switch2'}))\n",
+                encoding="utf-8",
+            )
+            os.chmod(inspector, 0o755)
+            provider = CachedProvider()
+            try:
+                document, report = discover(
+                    sources=_sources(),
+                    overrides=_overrides(),
+                    markdown=markdown,
+                    provider=provider,
+                    nro_inspect_bin=inspector,
+                )
+            finally:
+                provider.close()
+
+        self.assertEqual(provider.downloads, 1)
+        self.assertEqual([item["package_id"] for item in report.proposed_additions], ["cached"])
+        self.assertEqual([item["package_id"] for item in document["sources"]], ["cached"])
+
+
+class ParallelDeterminismTests(unittest.TestCase):
+    def test_workers_four_produces_byte_identical_report_to_workers_one(self) -> None:
+        from datetime import datetime, timezone
+
+        def build_provider() -> CountingProvider:
+            provider = CountingProvider()
+            for index in range(6):
+                slug = f"example/existing-{index}"
+                provider.add(100 + index, slug)
+            for index in range(8):
+                slug = f"example/feed-{index}"
+                provider.add(200 + index, slug)
+                url = f"https://github.com/example/feed-{index}/releases/download/v1/feed-{index}.nro"
+                provider.release_map[slug] = [_release(_asset(f"feed-{index}.nro", url))]
+            return provider
+
+        sources = _sources(*[_source(f"existing-{index}", 100 + index, f"example/existing-{index}") for index in range(6)])
+        rows = "\n".join(
+            f"| Feed {index} | [Yes](https://github.com/example/feed-{index}) | Application |" for index in range(8)
+        )
+        markdown = f"""
+| Name | Open Source | Type |
+|---|---|---|
+{rows}
+"""
+        moment = datetime(2026, 11, 28, tzinfo=timezone.utc)
+        document_one, report_one = discover(
+            sources=sources,
+            overrides=_overrides(),
+            markdown=markdown,
+            provider=build_provider(),
+            now=moment,
+            workers=1,
+        )
+        document_four, report_four = discover(
+            sources=sources,
+            overrides=_overrides(),
+            markdown=markdown,
+            provider=build_provider(),
+            now=moment,
+            workers=4,
+        )
+
+        self.assertEqual(report_one, report_four)
+        self.assertEqual(
+            json.dumps(report_one.to_dict(), sort_keys=True),
+            json.dumps(report_four.to_dict(), sort_keys=True),
+        )
+        self.assertEqual(json.dumps(document_one, sort_keys=True), json.dumps(document_four, sort_keys=True))
+
+
+def build_benchmark_case(existing_count: int = 91, feed_count: int = 20, latency: float = 0.005):
+    provider = CountingProvider(latency=latency)
+    entries = []
+    for index in range(existing_count):
+        slug = f"example/existing-{index}"
+        provider.add(1000 + index, slug)
+        entries.append(_source(f"existing-{index}", 1000 + index, slug))
+    rows = []
+    for index in range(feed_count):
+        slug = f"example/feed-{index}"
+        provider.add(2000 + index, slug)
+        url = f"https://github.com/example/feed-{index}/releases/download/v1/feed-{index}.nro"
+        provider.release_map[slug] = [_release(_asset(f"feed-{index}.nro", url))]
+        rows.append(f"| Feed {index} | [Yes](https://github.com/{slug}) | Application |")
+    markdown = "| Name | Open Source | Type |\n|---|---|---|\n" + "\n".join(rows) + "\n"
+    return provider, _sources(*entries), markdown
 
 
 class ParseShapeTests(unittest.TestCase):
