@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "kaiupdater/async_worker.hpp"
+#include "kaiupdater/input_tracker.hpp"
 #include "kaiupdater/sha256.hpp"
 #include "kaiupdater/ui_layout.hpp"
 #include "kaiupdater/updater_shell.hpp"
@@ -36,6 +37,16 @@ public:
         confirmed_package = std::move(package_id);
     }
     void start_release_notes(std::size_t index) override { notes_requests.push_back(index); }
+    void start_restore_upstream(std::size_t index) override { restore_indices.push_back(index); }
+    void start_unbind_source(std::size_t index) override { unbind_indices.push_back(index); }
+    void start_toggle_custom_channel(std::size_t index) override { channel_indices.push_back(index); }
+    void start_toggle_manual_update(std::size_t index) override { manual_indices.push_back(index); }
+    void start_kaihen_diagnostics() override { diagnostics_called = true; }
+    std::vector<std::size_t> restore_indices;
+    std::vector<std::size_t> unbind_indices;
+    std::vector<std::size_t> channel_indices;
+    std::vector<std::size_t> manual_indices;
+    bool diagnostics_called = false;
     void request_network_reset() override { reset_called = true; }
     void request_cancel() override { cancel_called = true; }
     void shutdown() override { shutdown_called = true; }
@@ -541,9 +552,317 @@ void test_release_notes_touch_close() {
     assert(ctrl.view().modal == kaiupdater::ModalKind::None);
 }
 
+void test_input_tracker_edges_and_suppression() {
+    using namespace kaiupdater;
+    InputTracker tracker;
+    InputSnapshot input{};
+
+    tracker.update(input);
+    assert(!tracker.pressed(Button::A));
+
+    input.a_held = true;
+    tracker.update(input);
+    assert(tracker.pressed(Button::A));
+    tracker.update(input);
+    assert(!tracker.pressed(Button::A));
+
+    input.a_held = false;
+    tracker.update(input);
+    assert(!tracker.pressed(Button::A));
+    input.a_held = true;
+    tracker.update(input);
+    assert(tracker.pressed(Button::A));
+
+    InputSnapshot reset{};
+    reset.boundary_reset = true;
+    reset.b_held = true;
+    tracker.update(reset);
+    assert(!tracker.pressed(Button::B));
+    assert(tracker.suppress_until_release());
+    InputSnapshot held{};
+    held.b_held = true;
+    tracker.update(held);
+    assert(!tracker.pressed(Button::B));
+    assert(tracker.suppress_until_release());
+    tracker.update(InputSnapshot{});
+    assert(!tracker.suppress_until_release());
+    tracker.update(held);
+    assert(tracker.pressed(Button::B));
+
+    tracker.suppress();
+    InputSnapshot x_press{};
+    x_press.x_held = true;
+    tracker.update(x_press);
+    assert(!tracker.pressed(Button::X));
+}
+
+void test_input_tracker_nav_repeater() {
+    using namespace kaiupdater;
+    InputTracker tracker;
+    InputSnapshot input{};
+    input.up_held = true;
+
+    tracker.update(input);
+    assert(tracker.up_step());
+    int frames_until_repeat = 0;
+    for (int i = 0; i < 30; ++i) {
+        tracker.update(input);
+        if (tracker.up_step()) {
+            frames_until_repeat = i + 1;
+            break;
+        }
+    }
+    assert(frames_until_repeat == 18);
+    int frames_to_next = 0;
+    for (int i = 0; i < 10; ++i) {
+        tracker.update(input);
+        if (tracker.up_step()) {
+            frames_to_next = i + 1;
+            break;
+        }
+    }
+    assert(frames_to_next == 4);
+
+    tracker.update(InputSnapshot{});
+    input.up_held = false;
+    input.down_held = true;
+    tracker.update(input);
+    assert(tracker.down_step());
+}
+
+void test_input_tracker_touch_gestures() {
+    using namespace kaiupdater;
+    {
+        InputTracker tracker;
+        InputSnapshot press{};
+        press.touch = {true, 100, 200};
+        tracker.update(press);
+        assert(!tracker.touch().tap);
+        InputSnapshot release{};
+        tracker.update(release);
+        assert(tracker.touch().tap);
+        assert(tracker.touch().tap_x == 100 && tracker.touch().tap_y == 200);
+        tracker.update(release);
+        assert(!tracker.touch().tap);
+    }
+    {
+        InputTracker tracker;
+        InputSnapshot press{};
+        press.touch = {true, 100, 200};
+        tracker.update(press);
+        InputSnapshot dragged{};
+        dragged.touch = {true, 100, 200 + 19};
+        tracker.update(dragged);
+        tracker.update(InputSnapshot{});
+        assert(!tracker.touch().tap);
+    }
+    {
+        InputTracker tracker;
+        InputSnapshot press{};
+        press.touch = {true, 100, 200};
+        tracker.update(press);
+        InputSnapshot small_move{};
+        small_move.touch = {true, 100, 200 + 18};
+        tracker.update(small_move);
+        tracker.update(InputSnapshot{});
+        assert(tracker.touch().tap);
+    }
+}
+
+void test_menu_action_dispatch() {
+    using namespace kaiupdater;
+    MockWorker worker;
+    UpdaterController ctrl(worker);
+    WorkerEvent inv;
+    inv.kind = WorkerEvent::Kind::InventoryLoaded;
+    inv.ok = true;
+    auto app = make_item("MenuApp", "1.0", "v2.0", UpdateStatus::UpdateAvailable);
+    app.binding.emplace().confirmed = true;
+    app.binding->source_kind = SourceKind::CustomRepo;
+    app.binding->repo_slug = "custom/repo";
+    app.has_custom_source = true;
+    inv.apps = {app};
+    worker.queued.push_back(inv);
+    bool exit_req = false;
+    ctrl.step({}, exit_req);
+
+    const auto press = [&](InputSnapshot input) {
+        ctrl.step(input, exit_req);
+        ctrl.step({}, exit_req);
+    };
+    const auto open_menu = [&] {
+        press({.minus_held = true});
+        assert(ctrl.view().modal == ModalKind::SourceMenu);
+    };
+    const auto complete_busy = [&] {
+        WorkerEvent done;
+        done.kind = WorkerEvent::Kind::SourceChanged;
+        done.ok = true;
+        done.apps = inv.apps;
+        worker.queued.push_back(done);
+        ctrl.step({}, exit_req);
+        assert(!ctrl.view().busy);
+    };
+    const auto select_item = [&](std::string_view label) {
+        const auto& items = ctrl.view().menu_items;
+        std::size_t target = 0;
+        bool found = false;
+        for (std::size_t i = 0; i < items.size(); ++i) {
+            if (std::string_view(items[i]).starts_with(label)) {
+                target = i;
+                found = true;
+                break;
+            }
+        }
+        assert(found);
+        while (ctrl.view().menu_selected != target) press({.down_held = true});
+        press({.a_held = true});
+    };
+
+    const auto& items_probe = [&] {
+        open_menu();
+        return ctrl.view().menu_items;
+    }();
+    bool has_unbind = false;
+    bool has_channel = false;
+    bool has_manual = false;
+    for (const auto& item : items_probe) {
+        has_unbind = has_unbind || item == "Unbind / Remove Custom Source";
+        has_channel = has_channel || std::string_view(item).starts_with("Switch Channel: ");
+        has_manual = has_manual || item == "Update Manually";
+    }
+    assert(has_unbind && has_channel && has_manual);
+
+    select_item("Unbind / Remove Custom Source");
+    assert(worker.unbind_indices == std::vector<std::size_t>{0});
+
+    complete_busy();
+    open_menu();
+    select_item("Switch Channel: ");
+    assert(worker.channel_indices == std::vector<std::size_t>{0});
+
+    complete_busy();
+    open_menu();
+    select_item("Update Manually");
+    assert(worker.manual_indices == std::vector<std::size_t>{0});
+
+    complete_busy();
+    open_menu();
+    select_item("kaiHEN System Diagnostics");
+    assert(worker.diagnostics_called);
+    assert(ctrl.view().modal == ModalKind::Diagnostics);
+}
+
+void test_inplace_row_update_equivalence() {
+    using namespace kaiupdater;
+    const auto build_inventory = [] {
+        std::vector<ManagedAppStatus> apps = {
+            make_item("Alpha", "1.0", "v1.0", UpdateStatus::UpToDate),
+            make_item("Beta", "1.0", "v2.0", UpdateStatus::UpdateAvailable),
+            make_item("Gamma", "1.0", "", UpdateStatus::NotChecked),
+        };
+        for (auto& app : apps) app.binding.emplace().confirmed = true;
+        return apps;
+    };
+    for (int filter_i = 0; filter_i < static_cast<int>(InventoryFilter::Count); ++filter_i) {
+        const auto filter = static_cast<InventoryFilter>(filter_i);
+        MockWorker worker;
+        UpdaterController ctrl(worker);
+        MockWorker ref_worker;
+        UpdaterController ref(ref_worker);
+        for (auto* w : {&worker, &ref_worker}) {
+            WorkerEvent inv;
+            inv.kind = WorkerEvent::Kind::InventoryLoaded;
+            inv.ok = true;
+            inv.apps = build_inventory();
+            w->queued.push_back(inv);
+        }
+        bool exit_req = false;
+        ctrl.step({}, exit_req);
+        ref.step({}, exit_req);
+        for (int i = 0; i < filter_i; ++i) {
+            ctrl.step({.r_held = true}, exit_req);
+            ctrl.step({}, exit_req);
+            ref.step({.r_held = true}, exit_req);
+            ref.step({}, exit_req);
+        }
+        assert(ctrl.view().active_filter == filter);
+        assert(ref.view().active_filter == filter);
+
+        auto final_apps = build_inventory();
+        final_apps[0].status = UpdateStatus::UpdateAvailable;
+        final_apps[0].status_detail = "Update available";
+        final_apps[1].status = UpdateStatus::UpToDate;
+        final_apps[2].status = UpdateStatus::UpToDate;
+        for (std::size_t i = 0; i < final_apps.size(); ++i) {
+            WorkerEvent ev;
+            ev.kind = WorkerEvent::Kind::CheckProgress;
+            ev.index = i;
+            ev.total_count = final_apps.size();
+            ev.ok = true;
+            ev.single_app = final_apps[i];
+            worker.queued.push_back(ev);
+            ctrl.step({}, exit_req);
+        }
+        WorkerEvent fin;
+        fin.kind = WorkerEvent::Kind::CheckFinished;
+        fin.ok = true;
+        fin.apps = final_apps;
+        ref_worker.queued.push_back(fin);
+        ref.step({}, exit_req);
+
+        assert(ctrl.view().rows.size() == ref.view().rows.size());
+        assert(ctrl.view().update_count == ref.view().update_count);
+        assert(ctrl.view().total_count == ref.view().total_count);
+        for (std::size_t i = 0; i < ref.view().rows.size(); ++i) {
+            const auto& a = ctrl.view().rows[i];
+            const auto& b = ref.view().rows[i];
+            assert(a.id == b.id);
+            assert(a.name == b.name);
+            assert(a.status == b.status);
+            assert(a.local_version == b.local_version);
+            assert(a.show_target_in_list == b.show_target_in_list);
+        }
+    }
+
+    {
+        MockWorker worker;
+        UpdaterController ctrl(worker);
+        WorkerEvent inv;
+        inv.kind = WorkerEvent::Kind::InventoryLoaded;
+        inv.ok = true;
+        inv.apps = build_inventory();
+        worker.queued.push_back(inv);
+        bool exit_req = false;
+        ctrl.step({}, exit_req);
+        ctrl.step({}, exit_req);
+        const auto rows_before = ctrl.view().rows.size();
+
+        WorkerEvent ev;
+        ev.kind = WorkerEvent::Kind::CheckProgress;
+        ev.index = 0;
+        ev.total_count = 3;
+        ev.ok = true;
+        ev.single_app = inv.apps[0];
+        ev.single_app.status_detail = "Re-checked, still current";
+        worker.queued.push_back(ev);
+        ctrl.step({}, exit_req);
+        assert(ctrl.view().rows.size() == rows_before);
+        assert(ctrl.view().rows[0].name == "Alpha");
+        assert(ctrl.view().rows[0].status == UpdateStatus::UpToDate);
+        assert(ctrl.view().rows[0].status_detail == "Re-checked, still current");
+        assert(ctrl.view().update_count == 1);
+    }
+}
+
 } // namespace
 
 int main() {
+    test_input_tracker_edges_and_suppression();
+    test_input_tracker_nav_repeater();
+    test_input_tracker_touch_gestures();
+    test_menu_action_dispatch();
+    test_inplace_row_update_equivalence();
     test_controller_flow();
     test_recovery_block_and_unverified_disclosure();
     test_async_worker_end_to_end();

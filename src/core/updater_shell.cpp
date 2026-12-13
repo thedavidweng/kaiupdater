@@ -5,8 +5,6 @@
 #include <unordered_set>
 #include <utility>
 
-#include "kaiupdater/ui_layout.hpp"
-
 namespace kaiupdater {
 
 namespace {
@@ -59,6 +57,17 @@ UiAppRow to_ui_row(const ManagedAppStatus& st, std::shared_ptr<const DecodedIcon
     return r;
 }
 
+bool row_visible(const ManagedAppStatus& app, InventoryFilter filter) {
+    switch (filter) {
+    case InventoryFilter::Updates: return app.status == UpdateStatus::UpdateAvailable;
+    case InventoryFilter::UpToDate: return app.status == UpdateStatus::UpToDate;
+    case InventoryFilter::Unidentified:
+        return !app.manual_update_by_catalog && (!app.binding || app.identity_conflict || !app.binding->confirmed ||
+            (app.local.installed && !app.local.nro.valid_nacp));
+    default: return true;
+    }
+}
+
 } // namespace
 
 UpdaterController::UpdaterController(WorkerBackend& worker,
@@ -66,7 +75,7 @@ UpdaterController::UpdaterController(WorkerBackend& worker,
                                      std::uint32_t viewport_h,
                                      bool dark_theme,
                                      bool network_connected)
-    : worker_(worker) {
+    : worker_(worker), layout_(compute_ui_layout(viewport_w, viewport_h)) {
     view_.viewport_w = viewport_w;
     view_.viewport_h = viewport_h;
     view_.dark_theme = dark_theme;
@@ -75,16 +84,15 @@ UpdaterController::UpdaterController(WorkerBackend& worker,
     view_.modal_title = "Loading apps";
     view_.modal_body = "Scanning the SD card";
     view_.busy = true;
-    const UiLayout layout = compute_ui_layout(viewport_w, viewport_h);
-    view_.visible_rows = layout.visible_rows;
+    view_.visible_rows = layout_.visible_rows;
     worker_.start_load_inventory();
 }
 
 void UpdaterController::set_viewport(std::uint32_t w, std::uint32_t h) {
     view_.viewport_w = w;
     view_.viewport_h = h;
-    const UiLayout layout = compute_ui_layout(w, h);
-    view_.visible_rows = layout.visible_rows;
+    layout_ = compute_ui_layout(w, h);
+    view_.visible_rows = layout_.visible_rows;
     ensure_selection_visible();
 }
 
@@ -112,12 +120,8 @@ const char* inventory_filter_label(InventoryFilter filter) {
     return "";
 }
 
-void UpdaterController::refresh_rows() {
-    const std::string selected_id = view_.selected < view_.rows.size() ? view_.rows[view_.selected].id : "";
-    view_.total_count = raw_apps_.size();
-    view_.update_count = 0;
-    view_.rows.clear();
-    row_indices_.clear();
+void UpdaterController::update_duplicate_name_flags() {
+    duplicate_name_flags_.assign(raw_apps_.size(), false);
     std::unordered_set<std::string_view> seen_names;
     std::unordered_set<std::string_view> repeated_names;
     for (const auto& app : raw_apps_) {
@@ -125,23 +129,26 @@ void UpdaterController::refresh_rows() {
         if (!seen_names.insert(name).second) repeated_names.insert(name);
     }
     for (std::size_t i = 0; i < raw_apps_.size(); ++i) {
+        duplicate_name_flags_[i] = repeated_names.contains(raw_apps_[i].local.entry.name);
+    }
+}
+
+void UpdaterController::refresh_rows() {
+    const std::string selected_id = view_.selected < view_.rows.size() ? view_.rows[view_.selected].id : "";
+    view_.total_count = raw_apps_.size();
+    view_.update_count = 0;
+    view_.rows.clear();
+    view_.rows.reserve(raw_apps_.size());
+    row_indices_.clear();
+    row_indices_.reserve(raw_apps_.size());
+    for (std::size_t i = 0; i < raw_apps_.size(); ++i) {
         const auto& app = raw_apps_[i];
         const bool update = app.status == UpdateStatus::UpdateAvailable;
         view_.update_count += update;
-        bool visible = true;
-        switch (view_.active_filter) {
-        case InventoryFilter::Updates: visible = update; break;
-        case InventoryFilter::UpToDate: visible = app.status == UpdateStatus::UpToDate; break;
-        case InventoryFilter::Unidentified:
-            visible = !app.manual_update_by_catalog && (!app.binding || app.identity_conflict || !app.binding->confirmed ||
-                (app.local.installed && !app.local.nro.valid_nacp));
-            break;
-        default: break;
-        }
-        if (visible) {
+        if (row_visible(app, view_.active_filter)) {
             if (app.local.entry.id == selected_id) view_.selected = view_.rows.size();
             view_.rows.push_back(to_ui_row(app, i < icons_.size() ? icons_[i] : nullptr));
-            view_.rows.back().show_target_in_list = repeated_names.contains(app.local.entry.name);
+            view_.rows.back().show_target_in_list = i < duplicate_name_flags_.size() && duplicate_name_flags_[i];
             row_indices_.push_back(i);
         }
     }
@@ -158,8 +165,27 @@ void UpdaterController::set_filter(InventoryFilter filter) {
 
 void UpdaterController::apply_app_update(std::size_t idx, const ManagedAppStatus& st) {
     if (idx >= raw_apps_.size()) return;
+    const bool was_visible = row_visible(raw_apps_[idx], view_.active_filter);
+    const bool was_update = raw_apps_[idx].status == UpdateStatus::UpdateAvailable;
+    const bool is_update = st.status == UpdateStatus::UpdateAvailable;
+    const bool now_visible = row_visible(st, view_.active_filter);
     raw_apps_[idx] = st;
-    refresh_rows();
+    if (was_visible != now_visible) {
+        refresh_rows();
+        return;
+    }
+    if (is_update != was_update) {
+        view_.update_count += is_update ? 1 : -1;
+    }
+    if (!now_visible) return;
+    const auto it = std::ranges::find(row_indices_, idx);
+    if (it == row_indices_.end()) {
+        refresh_rows();
+        return;
+    }
+    const auto pos = static_cast<std::size_t>(it - row_indices_.begin());
+    view_.rows[pos] = to_ui_row(raw_apps_[idx], idx < icons_.size() ? icons_[idx] : nullptr);
+    view_.rows[pos].show_target_in_list = idx < duplicate_name_flags_.size() && duplicate_name_flags_[idx];
 }
 
 bool UpdaterController::handle_worker_events() {
@@ -169,7 +195,7 @@ bool UpdaterController::handle_worker_events() {
         return false;
     }
 
-    for (const auto& ev : events) {
+    for (auto& ev : events) {
         if (ev.kaihen_sd) {
             view_.kaihen_diagnostics.sd = *ev.kaihen_sd;
             if (view_.modal == ModalKind::Diagnostics) render_diagnostics_modal();
@@ -193,14 +219,16 @@ bool UpdaterController::handle_worker_events() {
             if (!ev.ok) {
                 raw_apps_.clear();
                 icons_.clear();
+                update_duplicate_name_flags();
                 refresh_rows();
                 view_.rows.clear();
                 view_.banner = ev.text;
                 view_.selected = 0;
                 view_.scroll_offset = 0;
             } else {
-                raw_apps_ = ev.apps;
-                icons_ = ev.icons;
+                raw_apps_ = std::move(ev.apps);
+                icons_ = std::move(ev.icons);
+                update_duplicate_name_flags();
                 refresh_rows();
                 view_.banner = ev.text.empty() ? "Press X to check for updates" : ev.text;
             }
@@ -212,7 +240,6 @@ bool UpdaterController::handle_worker_events() {
                     "\nNew installations are blocked until unresolved recovery artifacts under "
                     "sdmc:/config/kaiupdater/tmp/ are inspected or cleared.";
             }
-            set_viewport(view_.viewport_w, view_.viewport_h);
             break;
 
         case WorkerEvent::Kind::CheckProgress:
@@ -227,15 +254,15 @@ bool UpdaterController::handle_worker_events() {
         case WorkerEvent::Kind::CheckFinished:
             view_.busy = false;
             if (ev.ok) {
-                raw_apps_ = ev.apps;
-                icons_ = ev.icons;
+                raw_apps_ = std::move(ev.apps);
+                icons_ = std::move(ev.icons);
+                update_duplicate_name_flags();
                 refresh_rows();
             }
             if (!ev.rate_limit_label.empty()) {
                 view_.rate_limit_label = ev.rate_limit_label;
             }
             view_.banner = ev.text;
-            set_viewport(view_.viewport_w, view_.viewport_h);
             break;
 
         case WorkerEvent::Kind::InstallProgress:
@@ -271,7 +298,6 @@ bool UpdaterController::handle_worker_events() {
                 view_.modal = ModalKind::None;
             }
             view_.banner = ev.text;
-            set_viewport(view_.viewport_w, view_.viewport_h);
             break;
 
         case WorkerEvent::Kind::SourceChanged:
@@ -285,8 +311,9 @@ bool UpdaterController::handle_worker_events() {
             }
             [[fallthrough]];
         case WorkerEvent::Kind::InventoryChanged:
-            raw_apps_ = ev.apps;
-            icons_ = ev.icons;
+            raw_apps_ = std::move(ev.apps);
+            icons_ = std::move(ev.icons);
+            update_duplicate_name_flags();
             refresh_rows();
             if (ev.ok && ev.focus_index && *ev.focus_index < raw_apps_.size()) {
                 set_filter(InventoryFilter::All);
@@ -352,54 +379,87 @@ void UpdaterController::open_sources_menu() {
     view_.modal_title = "Manage Sources";
     view_.menu_selected = 0;
     view_.menu_items = {"Add App from GitHub URL"};
+    menu_actions_ = {MenuAction::AddApp};
     if (!row_indices_.empty()) {
         const auto& app = raw_apps_[row_indices_[view_.selected]];
         if (!app.protected_target && !app.unauthorized_target) {
             view_.menu_items.push_back("Bind / Switch Source for Selected App");
-            if (app.binding && app.binding->can_restore_upstream()) view_.menu_items.push_back("Restore Upstream Source");
+            menu_actions_.push_back(MenuAction::BindSource);
+            if (app.binding && app.binding->can_restore_upstream()) {
+                view_.menu_items.push_back("Restore Upstream Source");
+                menu_actions_.push_back(MenuAction::RestoreUpstream);
+            }
             if (app.has_custom_source && app.binding && app.binding->source_kind == SourceKind::CustomRepo) {
                 view_.menu_items.push_back(std::string(kChannelMenuPrefix) +
                     (app.local.entry.prerelease ? "Prerelease -> Stable" : "Stable -> Prerelease") +
                     (app.local.entry.pinned_tag.empty() ? "" : " (Unpin Tag)"));
+                menu_actions_.push_back(MenuAction::ToggleChannel);
             }
-            if (app.binding || app.has_custom_source) view_.menu_items.emplace_back(kUnbindMenuItem);
-            if (!app.candidate_assets.empty()) view_.menu_items.emplace_back(kAssetMenuItem);
+            if (app.binding || app.has_custom_source) {
+                view_.menu_items.emplace_back(kUnbindMenuItem);
+                menu_actions_.push_back(MenuAction::Unbind);
+            }
+            if (!app.candidate_assets.empty()) {
+                view_.menu_items.emplace_back(kAssetMenuItem);
+                menu_actions_.push_back(MenuAction::SelectAsset);
+            }
             if (!app.manual_update_by_catalog) {
                 view_.menu_items.emplace_back(app.manual_update_by_user ? kResumeManagedUpdates : kSetManualUpdate);
+                menu_actions_.push_back(MenuAction::ToggleManualUpdate);
             }
         }
-        if (app.release) view_.menu_items.emplace_back(kNotesMenuItem);
+        if (app.release) {
+            view_.menu_items.emplace_back(kNotesMenuItem);
+            menu_actions_.push_back(MenuAction::ViewNotes);
+        }
     }
     view_.menu_items.emplace_back(kDiagnosticsMenuItem);
+    menu_actions_.push_back(MenuAction::Diagnostics);
 }
 
 void UpdaterController::select_menu_item() {
-    const auto item = view_.menu_items[view_.menu_selected];
     if (view_.modal == ModalKind::AssetPicker) {
+        const auto item = view_.menu_items[view_.menu_selected];
         const auto index = pending_indices_.front();
         close_modal();
         view_.busy = true;
         worker_.start_select_asset(index, item);
         return;
     }
+    const auto action = menu_actions_[view_.menu_selected];
     close_modal();
-    if (item == kDiagnosticsMenuItem) {
+    switch (action) {
+    case MenuAction::Diagnostics:
         open_diagnostics();
-    } else if (item == kNotesMenuItem) {
+        break;
+    case MenuAction::ViewNotes:
         open_notes_modal();
-    } else if (item == kAssetMenuItem) {
+        break;
+    case MenuAction::SelectAsset:
         open_asset_picker(row_indices_[view_.selected]);
-    } else if (item == kSetManualUpdate || item == kResumeManagedUpdates) {
+        break;
+    case MenuAction::ToggleManualUpdate:
         view_.busy = true;
         worker_.start_toggle_manual_update(row_indices_[view_.selected]);
-    } else if (item == "Restore Upstream Source" || item == kUnbindMenuItem || item.starts_with(kChannelMenuPrefix)) {
+        break;
+    case MenuAction::RestoreUpstream:
         view_.busy = true;
-        const auto index = row_indices_[view_.selected];
-        if (item == kUnbindMenuItem) worker_.start_unbind_source(index);
-        else if (item.starts_with(kChannelMenuPrefix)) worker_.start_toggle_custom_channel(index);
-        else worker_.start_restore_upstream(index);
-    } else {
-        request_source_keyboard(item == "Bind / Switch Source for Selected App");
+        worker_.start_restore_upstream(row_indices_[view_.selected]);
+        break;
+    case MenuAction::Unbind:
+        view_.busy = true;
+        worker_.start_unbind_source(row_indices_[view_.selected]);
+        break;
+    case MenuAction::ToggleChannel:
+        view_.busy = true;
+        worker_.start_toggle_custom_channel(row_indices_[view_.selected]);
+        break;
+    case MenuAction::AddApp:
+        request_source_keyboard(false);
+        break;
+    case MenuAction::BindSource:
+        request_source_keyboard(true);
+        break;
     }
 }
 
@@ -440,7 +500,7 @@ std::optional<SwkbdRequest> UpdaterController::take_keyboard_request() {
 }
 
 void UpdaterController::on_keyboard_submitted(const SwkbdResult& result) {
-    suppress_until_release_ = true;
+    tracker_.suppress();
     if (!result.submitted || result.text.empty()) return;
     view_.busy = true;
     if (keyboard_bind_index_) {
@@ -653,154 +713,115 @@ void UpdaterController::confirm_pending_action() {
     pending_indices_.clear();
 }
 
-bool UpdaterController::step(const InputSnapshot& input, bool& out_exit_requested) {
-    out_exit_requested = false;
-    bool dirty = handle_worker_events();
+bool UpdaterController::step_modal(bool dirty) {
+    const auto& gesture = tracker_.touch();
+    const bool up_step = tracker_.up_step();
+    const bool down_step = tracker_.down_step();
+    const bool a_down = tracker_.pressed(Button::A);
+    const bool b_down = tracker_.pressed(Button::B);
+    const bool x_down = tracker_.pressed(Button::X);
+    const bool l_down = tracker_.pressed(Button::L);
+    const bool r_down = tracker_.pressed(Button::R);
+    const bool left_down = tracker_.pressed(Button::Left);
+    const bool right_down = tracker_.pressed(Button::Right);
+    const bool minus_down = tracker_.pressed(Button::Minus);
 
-    const bool any_held = input.up_held || input.down_held || input.left_held || input.right_held ||
-                          input.a_held || input.b_held || input.x_held || input.y_held ||
-                          input.l_held || input.r_held || input.minus_held || input.plus_held || input.touch.active;
-    if (input.boundary_reset) {
-        suppress_until_release_ = true;
-    } else if (suppress_until_release_ && !any_held) {
-        suppress_until_release_ = false;
-    }
-
-    auto edge = [&](bool now, bool& prev) -> bool {
-        const bool fire = !suppress_until_release_ && now && !prev;
-        prev = now;
-        return fire;
-    };
-
-    const bool minus_down = edge(input.minus_held, prev_minus_);
-    const bool plus_down = edge(input.plus_held, prev_plus_);
-    const bool a_down = edge(input.a_held, prev_a_);
-    const bool b_down = edge(input.b_held, prev_b_);
-    const bool x_down = edge(input.x_held, prev_x_);
-    const bool y_down = edge(input.y_held, prev_y_);
-    const bool l_down = edge(input.l_held, prev_l_);
-    const bool r_down = edge(input.r_held, prev_r_);
-    const bool left_down = edge(input.left_held, prev_left_);
-    const bool right_down = edge(input.right_held, prev_right_);
-    const bool up_step = up_rep_.step(input.up_held, suppress_until_release_);
-    const bool down_step = down_rep_.step(input.down_held, suppress_until_release_);
-
-    if (plus_down) {
-        worker_.request_cancel();
-        out_exit_requested = true;
-        return dirty;
-    }
-
-    // Touch handling
-    bool touch_tap = false;
-    std::int32_t tap_x = 0;
-    std::int32_t tap_y = 0;
-    if (!suppress_until_release_) {
-        if (input.touch.active && !prev_touch_) {
-            touch_start_x_ = input.touch.x;
-            touch_start_y_ = input.touch.y;
-            touch_dragged_ = false;
-        } else if (input.touch.active && prev_touch_) {
-            if (std::abs(input.touch.y - touch_start_y_) > 18) {
-                touch_dragged_ = true;
-            }
-        } else if (!input.touch.active && prev_touch_ && !touch_dragged_) {
-            touch_tap = true;
-            tap_x = touch_start_x_;
-            tap_y = touch_start_y_;
-        }
-    }
-    prev_touch_ = input.touch.active;
-
-    if (view_.modal != ModalKind::None) {
-        if (view_.modal == ModalKind::LoadingInventory) return dirty;
-        if (view_.modal == ModalKind::Progress) {
-            if (b_down) {
-                worker_.request_cancel();
-                view_.modal_body = "Cancelling...";
-                dirty = true;
-            }
-            return dirty;
-        }
-        const UiLayout layout = compute_ui_layout(view_.viewport_w, view_.viewport_h);
-        if (view_.modal == ModalKind::SourceMenu || view_.modal == ModalKind::AssetPicker) {
-            const auto count = view_.menu_items.size();
-            if (up_step || down_step) {
-                view_.menu_selected = (view_.menu_selected + (up_step ? count - 1 : 1)) % count;
-                dirty = true;
-            }
-            if (b_down || minus_down || (touch_tap && layout.modal_close_btn.contains(tap_x, tap_y))) {
-                close_modal();
-                return true;
-            }
-            if (a_down) {
-                select_menu_item();
-                return true;
-            }
-            const auto first = view_.menu_selected / UiLayout::menu_capacity * UiLayout::menu_capacity;
-            for (std::size_t i = 0; touch_tap && i < UiLayout::menu_capacity && first + i < count; ++i) {
-                if (layout.source_menu_item_rect(i).contains(tap_x, tap_y)) {
-                    view_.menu_selected = first + i;
-                    select_menu_item();
-                    return true;
-                }
-            }
-            return dirty;
-        }
-        if (view_.modal == ModalKind::ConfirmAction) {
-            if (up_step || down_step) {
-                if (pending_action_ == PendingAction::ConfirmSource) {
-                    const auto count = raw_apps_[pending_indices_.front()].catalog_candidates.size();
-                    candidate_index_ = (candidate_index_ + (up_step ? count - 1 : 1)) % count;
-                    show_source_candidate();
-                } else {
-                    view_.notes_scroll = std::max(0, view_.notes_scroll + (up_step ? -1 : 1));
-                }
-                dirty = true;
-            }
-            if (left_down || right_down) {
-                view_.modal_focus_confirm = !view_.modal_focus_confirm;
-                dirty = true;
-            }
-            if ((a_down && view_.modal_focus_confirm) ||
-                (touch_tap && layout.modal_confirm_btn.contains(tap_x, tap_y))) {
-                confirm_pending_action();
-                return true;
-            }
-            if (b_down || a_down || (touch_tap && layout.modal_cancel_btn.contains(tap_x, tap_y))) {
-                close_modal();
-                return true;
-            }
-            return dirty;
-        }
-        if (view_.modal == ModalKind::ReleaseNotes || view_.modal == ModalKind::Diagnostics) {
-            if (up_step && view_.notes_scroll > 0) {
-                --view_.notes_scroll;
-                dirty = true;
-            } else if (down_step) {
-                ++view_.notes_scroll;
-                dirty = true;
-            } else if (view_.modal == ModalKind::Diagnostics && x_down && !view_.busy) {
-                open_diagnostics();
-                dirty = true;
-            }
-            if (b_down || l_down || r_down ||
-                (touch_tap && compute_ui_layout(view_.viewport_w, view_.viewport_h)
-                                  .notes_close_btn.contains(tap_x, tap_y))) {
-                close_modal();
-                dirty = true;
-            }
-            return dirty;
-        }
-        // ModalKind::Error
-        if (b_down || a_down ||
-            (touch_tap && compute_ui_layout(view_.viewport_w, view_.viewport_h)
-                              .modal_close_btn.contains(tap_x, tap_y))) {
-            view_.modal = ModalKind::None;
+    if (view_.modal == ModalKind::LoadingInventory) return dirty;
+    if (view_.modal == ModalKind::Progress) {
+        if (b_down) {
+            worker_.request_cancel();
+            view_.modal_body = "Cancelling...";
             dirty = true;
         }
         return dirty;
     }
+    if (view_.modal == ModalKind::SourceMenu || view_.modal == ModalKind::AssetPicker) {
+        const auto count = view_.menu_items.size();
+        if (up_step || down_step) {
+            view_.menu_selected = (view_.menu_selected + (up_step ? count - 1 : 1)) % count;
+            dirty = true;
+        }
+        if (b_down || minus_down || (gesture.tap && layout_.modal_close_btn.contains(gesture.tap_x, gesture.tap_y))) {
+            close_modal();
+            return true;
+        }
+        if (a_down) {
+            select_menu_item();
+            return true;
+        }
+        const auto first = view_.menu_selected / UiLayout::menu_capacity * UiLayout::menu_capacity;
+        for (std::size_t i = 0; gesture.tap && i < UiLayout::menu_capacity && first + i < count; ++i) {
+            if (layout_.source_menu_item_rect(i).contains(gesture.tap_x, gesture.tap_y)) {
+                view_.menu_selected = first + i;
+                select_menu_item();
+                return true;
+            }
+        }
+        return dirty;
+    }
+    if (view_.modal == ModalKind::ConfirmAction) {
+        if (up_step || down_step) {
+            if (pending_action_ == PendingAction::ConfirmSource) {
+                const auto count = raw_apps_[pending_indices_.front()].catalog_candidates.size();
+                candidate_index_ = (candidate_index_ + (up_step ? count - 1 : 1)) % count;
+                show_source_candidate();
+            } else {
+                view_.notes_scroll = std::max(0, view_.notes_scroll + (up_step ? -1 : 1));
+            }
+            dirty = true;
+        }
+        if (left_down || right_down) {
+            view_.modal_focus_confirm = !view_.modal_focus_confirm;
+            dirty = true;
+        }
+        if ((a_down && view_.modal_focus_confirm) ||
+            (gesture.tap && layout_.modal_confirm_btn.contains(gesture.tap_x, gesture.tap_y))) {
+            confirm_pending_action();
+            return true;
+        }
+        if (b_down || a_down || (gesture.tap && layout_.modal_cancel_btn.contains(gesture.tap_x, gesture.tap_y))) {
+            close_modal();
+            return true;
+        }
+        return dirty;
+    }
+    if (view_.modal == ModalKind::ReleaseNotes || view_.modal == ModalKind::Diagnostics) {
+        if (up_step && view_.notes_scroll > 0) {
+            --view_.notes_scroll;
+            dirty = true;
+        } else if (down_step) {
+            ++view_.notes_scroll;
+            dirty = true;
+        } else if (view_.modal == ModalKind::Diagnostics && x_down && !view_.busy) {
+            open_diagnostics();
+            dirty = true;
+        }
+        if (b_down || l_down || r_down ||
+            (gesture.tap && layout_.notes_close_btn.contains(gesture.tap_x, gesture.tap_y))) {
+            close_modal();
+            dirty = true;
+        }
+        return dirty;
+    }
+    if (b_down || a_down ||
+        (gesture.tap && layout_.modal_close_btn.contains(gesture.tap_x, gesture.tap_y))) {
+        view_.modal = ModalKind::None;
+        dirty = true;
+    }
+    return dirty;
+}
+
+bool UpdaterController::step_main_list(bool dirty) {
+    const auto& gesture = tracker_.touch();
+    const bool up_step = tracker_.up_step();
+    const bool down_step = tracker_.down_step();
+    const bool a_down = tracker_.pressed(Button::A);
+    const bool b_down = tracker_.pressed(Button::B);
+    const bool x_down = tracker_.pressed(Button::X);
+    const bool y_down = tracker_.pressed(Button::Y);
+    const bool l_down = tracker_.pressed(Button::L);
+    const bool r_down = tracker_.pressed(Button::R);
+    const bool minus_down = tracker_.pressed(Button::Minus);
 
     const int filter_count = static_cast<int>(InventoryFilter::Count);
     if (l_down || r_down) {
@@ -808,17 +829,15 @@ bool UpdaterController::step(const InputSnapshot& input, bool& out_exit_requeste
         set_filter(static_cast<InventoryFilter>((active + (l_down ? filter_count - 1 : 1)) % filter_count));
         return true;
     }
-    if (touch_tap) {
-        const auto layout = compute_ui_layout(view_.viewport_w, view_.viewport_h);
+    if (gesture.tap) {
         for (int i = 0; i < filter_count; ++i) {
-            if (layout.filter_rect(i).contains(tap_x, tap_y)) {
+            if (layout_.filter_rect(i).contains(gesture.tap_x, gesture.tap_y)) {
                 set_filter(static_cast<InventoryFilter>(i));
                 return true;
             }
         }
     }
 
-    // Main list interactions
     if (!view_.rows.empty()) {
         if (up_step) {
             if (view_.selected > 0) {
@@ -857,12 +876,11 @@ bool UpdaterController::step(const InputSnapshot& input, bool& out_exit_requeste
         dirty = true;
     }
 
-    if (touch_tap && !view_.rows.empty()) {
-        const UiLayout layout = compute_ui_layout(view_.viewport_w, view_.viewport_h);
-        for (std::size_t vi = 0; vi < layout.visible_rows; ++vi) {
+    if (gesture.tap && !view_.rows.empty()) {
+        for (std::size_t vi = 0; vi < layout_.visible_rows; ++vi) {
             const std::size_t idx = view_.scroll_offset + vi;
             if (idx >= view_.rows.size()) break;
-            if (layout.row_rect(vi).contains(tap_x, tap_y)) {
+            if (layout_.row_rect(vi).contains(gesture.tap_x, gesture.tap_y)) {
                 if (view_.selected == idx && !view_.busy) {
                     open_primary_action();
                 } else {
@@ -875,6 +893,24 @@ bool UpdaterController::step(const InputSnapshot& input, bool& out_exit_requeste
     }
 
     return dirty;
+}
+
+bool UpdaterController::step(const InputSnapshot& input, bool& out_exit_requested) {
+    out_exit_requested = false;
+    bool dirty = handle_worker_events();
+
+    tracker_.update(input);
+
+    if (tracker_.pressed(Button::Plus)) {
+        worker_.request_cancel();
+        out_exit_requested = true;
+        return dirty;
+    }
+
+    if (view_.modal != ModalKind::None) {
+        return step_modal(dirty);
+    }
+    return step_main_list(dirty);
 }
 
 AppShell::AppShell(PlatformServices& platform, WorkerBackend& worker)
@@ -933,10 +969,10 @@ ShellOutcome AppShell::run() {
             continue;
         }
         teardowns.steps.push_back(step.exit);
-        if (std::string(step.name) == "display") {
+        if (std::string_view(step.name) == "display") {
             display_ready = true;
         }
-        if (std::string(step.name) == "network") {
+        if (std::string_view(step.name) == "network") {
             network_ok = true;
         }
     }
