@@ -19,6 +19,7 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tools.catalog.discover import (  # noqa: E402
+    DiscoveryError,
     GitHubHttpProvider,
     ReleaseAsset,
     ReleaseSummary,
@@ -458,6 +459,28 @@ class AssetCacheTests(unittest.TestCase):
         self.assertEqual(provider.downloads, 1)
         self.assertEqual([item["package_id"] for item in report.proposed_additions], ["cached"])
         self.assertEqual([item["package_id"] for item in document["sources"]], ["cached"])
+
+
+    def test_rejected_oversized_zip_leaves_no_partial_cache_file(self) -> None:
+        class OversizedProvider(GitHubHttpProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.downloads = 0
+
+            def _download_uncached(self, download_url: str, dest: Path, limit: int) -> None:
+                self.downloads += 1
+                dest.write_bytes(b"partial")
+                raise DiscoveryError(f"asset exceeded {limit} bytes: {download_url}")
+
+        provider = OversizedProvider()
+        asset = _asset("huge.zip", "https://github.com/example/huge/releases/download/v1/huge.zip")
+        try:
+            for _ in range(3):
+                self.assertIsNone(provider.zip_members(asset))
+            self.assertEqual(provider.downloads, 3)
+            self.assertEqual(list(Path(provider._tempdir.name).iterdir()), [])
+        finally:
+            provider.close()
 
 
 class ParallelDeterminismTests(unittest.TestCase):

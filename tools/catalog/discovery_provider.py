@@ -205,6 +205,11 @@ class GitHubHttpProvider:
                 self._download_uncached(url, path, limit)
             except BaseException as exc:
                 error = exc
+            if error is not None:
+                try:
+                    path.unlink(missing_ok=True)
+                except OSError:
+                    pass
             with self._asset_lock:
                 if error is None:
                     self._asset_cache[url] = path
