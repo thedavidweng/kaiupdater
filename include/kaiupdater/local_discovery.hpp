@@ -69,5 +69,8 @@ LocalIdentification identify_local_app(const LocalInventoryItem& local, const Ca
                                        std::string_view verified_custom_nro_sha256 = {});
 SourceBinding make_catalog_binding(const LocalInventoryItem& local, const CatalogPackageRecord& pkg);
 void set_catalog_source(SourceBinding& binding, const CatalogPackageRecord& pkg);
+bool binding_externally_changed(const SourceBinding& binding, const LocalInventoryItem& local);
+bool binding_matches_verified_catalog(const SourceBinding& binding, const CatalogPackageRecord& pkg,
+                                      const LocalInventoryItem& local);
 
 } // namespace kaiupdater
