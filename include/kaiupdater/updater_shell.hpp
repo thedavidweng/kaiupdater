@@ -6,7 +6,9 @@
 #include <string_view>
 #include <vector>
 
+#include "kaiupdater/input_tracker.hpp"
 #include "kaiupdater/platform_services.hpp"
+#include "kaiupdater/ui_layout.hpp"
 
 namespace kaiupdater {
 
@@ -51,28 +53,24 @@ private:
         ConfirmSource,
     };
 
-    struct NavRepeater {
-        bool held = false;
-        int frames = 0;
-        bool step(bool now_held, bool suppress) {
-            if (suppress || !now_held) {
-                held = false;
-                frames = 0;
-                return false;
-            }
-            if (!held) {
-                held = true;
-                frames = 0;
-                return true;
-            }
-            ++frames;
-            return frames >= 18 && ((frames - 18) % 4 == 0);
-        }
+    enum class MenuAction {
+        AddApp,
+        BindSource,
+        RestoreUpstream,
+        ToggleChannel,
+        Unbind,
+        SelectAsset,
+        ToggleManualUpdate,
+        ViewNotes,
+        Diagnostics,
     };
 
     bool handle_worker_events();
     void apply_app_update(std::size_t idx, const ManagedAppStatus& st);
     void refresh_rows();
+    void update_duplicate_name_flags();
+    bool step_modal(bool dirty);
+    bool step_main_list(bool dirty);
     void set_filter(InventoryFilter filter);
     void open_sources_menu();
     void request_source_keyboard(bool bind);
@@ -91,33 +89,19 @@ private:
 
     WorkerBackend& worker_;
     UpdaterView view_;
+    UiLayout layout_;
     std::vector<ManagedAppStatus> raw_apps_;
     std::vector<std::shared_ptr<const DecodedIcon>> icons_;
     std::vector<std::size_t> row_indices_;
+    std::vector<bool> duplicate_name_flags_;
+    std::vector<MenuAction> menu_actions_;
     std::optional<SwkbdRequest> keyboard_request_;
     std::optional<std::size_t> keyboard_bind_index_;
     std::size_t candidate_index_ = 0;
     std::optional<std::size_t> notes_index_;
     std::string recovery_detail_;
 
-    bool suppress_until_release_ = false;
-    bool prev_a_ = false;
-    bool prev_b_ = false;
-    bool prev_x_ = false;
-    bool prev_y_ = false;
-    bool prev_l_ = false;
-    bool prev_r_ = false;
-    bool prev_left_ = false;
-    bool prev_right_ = false;
-    bool prev_minus_ = false;
-    bool prev_plus_ = false;
-    bool prev_touch_ = false;
-    std::int32_t touch_start_x_ = 0;
-    std::int32_t touch_start_y_ = 0;
-    bool touch_dragged_ = false;
-
-    NavRepeater up_rep_;
-    NavRepeater down_rep_;
+    InputTracker tracker_;
 
     PendingAction pending_action_ = PendingAction::None;
     std::vector<std::size_t> pending_indices_;
