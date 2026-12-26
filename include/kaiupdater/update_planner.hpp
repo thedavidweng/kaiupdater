@@ -58,9 +58,6 @@ struct ManagedAppStatus {
 
 inline constexpr std::string_view kLocalHashOnlyLabel = "Custom source: no publisher checksum to verify downloads";
 
-AssetMatchResult match_custom_release_assets(const RepositoryEntry& entry, std::span<const ReleaseAsset> assets,
-                                             std::string_view self_nro_rel_path);
-
 ManagedAppStatus resolve_app_status(
     const LocalInventoryItem& local,
     const ReleaseFetchResult& fetch,

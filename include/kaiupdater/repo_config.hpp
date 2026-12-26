@@ -42,6 +42,7 @@ struct AppConfig {
 bool is_valid_github_repo(std::string_view repo);
 bool is_eligible_repo(std::string_view repo);
 bool is_eligible_component(std::string_view path);
+bool is_eligible_component_lower(std::string_view lower_path);
 
 struct GitHubSource {
     std::string repo_slug;
@@ -77,11 +78,14 @@ bool has_safe_sdmc_path(const std::filesystem::path& path, const std::filesystem
 /// bootloader, hbmenu.nro, system schemes, canonical kaiupdater.nro, or self_nro_rel_path).
 bool is_protected_path(std::string_view raw_or_rel_path,
                        std::string_view self_nro_rel_path = "switch/kaiupdater/kaiupdater.nro");
+bool is_protected_path_lower(std::string_view lower_rel_path, std::string_view lower_self_nro_rel_path);
 
 /// Returns true iff `raw_or_rel_path` is an authorized v1 NRO destination:
 /// normalized under "switch/", ending with ".nro", and not a Protected Path.
 bool is_authorized_v1_nro_target(std::string_view raw_or_rel_path,
                                  std::string_view self_nro_rel_path = "switch/kaiupdater/kaiupdater.nro");
+bool is_authorized_v1_nro_target_lower(std::string_view lower_rel_path,
+                                       std::string_view lower_self_nro_rel_path);
 
 bool parse_repos_json(std::string_view json,
                       std::vector<RepositoryEntry>& out_entries,

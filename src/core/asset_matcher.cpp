@@ -35,18 +35,8 @@ AssetMatchResult match_release_assets(const RepositoryEntry& entry,
     std::vector<ReleaseAsset> matches;
 
     for (const auto& a : assets) {
-        if (!entry.sha256_asset.empty() && a.name == entry.sha256_asset) {
-            res.checksum_asset = a;
-            continue;
-        }
-        const auto ext = std::string_view(a.name).substr(a.name.size() < 4 ? 0 : a.name.size() - 4);
-        const bool nro_extension = ext.size() == 4 && ext[0] == '.' &&
-            (ext[1] == 'n' || ext[1] == 'N') && (ext[2] == 'r' || ext[2] == 'R') &&
-            (ext[3] == 'o' || ext[3] == 'O');
-        if (entry.asset == "*.nro" ? nro_extension : glob_match(entry.asset, a.name)) {
-            res.candidate_names.push_back(a.name);
-            matches.push_back(a);
-        }
+        if (!entry.sha256_asset.empty() && a.name == entry.sha256_asset) { res.checksum_asset = a; continue; }
+        if (entry.asset == "*.nro" ? ascii_iends_with(a.name, ".nro") : glob_match(entry.asset, a.name)) { res.candidate_names.push_back(a.name); matches.push_back(a); }
     }
 
     if (matches.empty()) {
@@ -58,6 +48,30 @@ AssetMatchResult match_release_assets(const RepositoryEntry& entry,
         res.status = AssetMatchStatus::Ambiguous;
     }
     return res;
+}
+
+bool is_zip_asset_name(std::string_view name) {
+    return ascii_iends_with(name, ".zip");
+}
+
+AssetMatchResult match_custom_release_assets(const RepositoryEntry& entry,
+                                             std::span<const ReleaseAsset> assets,
+                                             std::string_view self_nro_rel_path) {
+    auto query = entry;
+    if (query.asset.empty()) query.asset = "*";
+    std::vector<ReleaseAsset> eligible;
+    for (const auto& asset : assets) {
+        if (asset.name == query.sha256_asset || (query.sha256_asset.empty() && asset.name == "SHA256SUMS")) {
+            if (query.sha256_asset.empty()) query.sha256_asset = asset.name;
+            eligible.push_back(asset);
+            continue;
+        }
+        if (asset.name.find_first_of("/\\:*?") != std::string::npos) continue;
+        auto target = "switch/" + asset.name;
+        if (is_zip_asset_name(asset.name)) target.replace(target.size() - 4, 4, ".nro");
+        if (is_authorized_v1_nro_target(target, self_nro_rel_path) && is_eligible_component(target)) { eligible.push_back(asset); }
+    }
+    return match_release_assets(query, eligible);
 }
 
 } // namespace kaiupdater
