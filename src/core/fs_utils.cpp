@@ -101,7 +101,7 @@ bool copy_file_verified(const std::filesystem::path& src,
         if (n > 0) { copied += static_cast<std::uint64_t>(n); continue; }
         if (n == 0) break;
         if (errno == EINTR) continue;
-        if (errno != ENOSYS && errno != EINVAL && errno != EXDEV && errno != EPERM) kernel_copy_failed = true;
+        if (errno != ENOSYS && errno != EINVAL && errno != EXDEV && errno != EPERM && errno != EOPNOTSUPP) kernel_copy_failed = true;
         break;
     }
     if (kernel_copy_failed) { std::fclose(in); std::fclose(out); std::filesystem::remove(dst, ec); out_error = "Write failure while copying file"; return false; }
