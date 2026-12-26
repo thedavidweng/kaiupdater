@@ -1,5 +1,6 @@
 #include "kaiupdater/sha256.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cctype>
 #include <cstdio>
@@ -23,6 +24,46 @@ constexpr std::uint32_t kRoundConstants[64] = {
 
 constexpr std::uint32_t rotr(std::uint32_t x, unsigned n) {
     return (x >> n) | (x << (32u - n));
+}
+
+constexpr std::uint32_t choose(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+    return z ^ (x & (y ^ z));
+}
+
+constexpr std::uint32_t majority(std::uint32_t x, std::uint32_t y, std::uint32_t z) {
+    return (x & y) ^ ((x ^ y) & z);
+}
+
+constexpr std::uint32_t big_sigma0(std::uint32_t x) {
+    return rotr(x, 2) ^ rotr(x, 13) ^ rotr(x, 22);
+}
+
+constexpr std::uint32_t big_sigma1(std::uint32_t x) {
+    return rotr(x, 6) ^ rotr(x, 11) ^ rotr(x, 25);
+}
+
+constexpr std::uint32_t small_sigma0(std::uint32_t x) {
+    return rotr(x, 7) ^ rotr(x, 18) ^ (x >> 3);
+}
+
+constexpr std::uint32_t small_sigma1(std::uint32_t x) {
+    return rotr(x, 17) ^ rotr(x, 19) ^ (x >> 10);
+}
+
+std::uint32_t load_be32(const std::uint8_t* p) {
+#if defined(__GNUC__) || defined(__clang__)
+    std::uint32_t value = 0;
+    std::memcpy(&value, p, sizeof(value));
+#if defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__
+    return __builtin_bswap32(value);
+#elif defined(__BYTE_ORDER__) && __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    return value;
+#endif
+#endif
+    return (static_cast<std::uint32_t>(p[0]) << 24) |
+           (static_cast<std::uint32_t>(p[1]) << 16) |
+           (static_cast<std::uint32_t>(p[2]) << 8) |
+           static_cast<std::uint32_t>(p[3]);
 }
 
 std::string_view trim_ws(std::string_view sv) {
@@ -69,15 +110,7 @@ Sha256::Sha256() {
 void Sha256::transform(const std::uint8_t block[64]) {
     std::uint32_t w[64]{};
     for (int i = 0; i < 16; ++i) {
-        w[i] = (static_cast<std::uint32_t>(block[i * 4]) << 24) |
-               (static_cast<std::uint32_t>(block[i * 4 + 1]) << 16) |
-               (static_cast<std::uint32_t>(block[i * 4 + 2]) << 8) |
-               static_cast<std::uint32_t>(block[i * 4 + 3]);
-    }
-    for (int i = 16; i < 64; ++i) {
-        const std::uint32_t s0 = rotr(w[i - 15], 7) ^ rotr(w[i - 15], 18) ^ (w[i - 15] >> 3);
-        const std::uint32_t s1 = rotr(w[i - 2], 17) ^ rotr(w[i - 2], 19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
+        w[i] = load_be32(block + i * 4);
     }
 
     std::uint32_t a = state_[0];
@@ -89,23 +122,62 @@ void Sha256::transform(const std::uint8_t block[64]) {
     std::uint32_t g = state_[6];
     std::uint32_t h = state_[7];
 
-    for (int i = 0; i < 64; ++i) {
-        const std::uint32_t S1 = rotr(e, 6) ^ rotr(e, 11) ^ rotr(e, 25);
-        const std::uint32_t ch = (e & f) ^ ((~e) & g);
-        const std::uint32_t temp1 = h + S1 + ch + kRoundConstants[i] + w[i];
-        const std::uint32_t S0 = rotr(a, 2) ^ rotr(a, 13) ^ rotr(a, 22);
-        const std::uint32_t maj = (a & b) ^ (a & c) ^ (b & c);
-        const std::uint32_t temp2 = S0 + maj;
+#define KAIUPDATER_SHA256_ROUND(index) do { \
+        const std::uint32_t temp1 = h + big_sigma1(e) + choose(e, f, g) + \
+            kRoundConstants[(index)] + w[(index)]; \
+        const std::uint32_t temp2 = big_sigma0(a) + majority(a, b, c); \
+        h = g; \
+        g = f; \
+        f = e; \
+        e = d + temp1; \
+        d = c; \
+        c = b; \
+        b = a; \
+        a = temp1 + temp2; \
+    } while (false)
 
-        h = g;
-        g = f;
-        f = e;
-        e = d + temp1;
-        d = c;
-        c = b;
-        b = a;
-        a = temp1 + temp2;
-    }
+#define KAIUPDATER_SHA256_ROUND_SCHEDULED(index) do { \
+        constexpr std::size_t round_index = (index); \
+        w[round_index] = w[round_index - 16] + small_sigma0(w[round_index - 15]) + \
+            w[round_index - 7] + small_sigma1(w[round_index - 2]); \
+        KAIUPDATER_SHA256_ROUND(round_index); \
+    } while (false)
+
+#define KAIUPDATER_SHA256_ROUND8(index) do { \
+        KAIUPDATER_SHA256_ROUND((index) + 0); \
+        KAIUPDATER_SHA256_ROUND((index) + 1); \
+        KAIUPDATER_SHA256_ROUND((index) + 2); \
+        KAIUPDATER_SHA256_ROUND((index) + 3); \
+        KAIUPDATER_SHA256_ROUND((index) + 4); \
+        KAIUPDATER_SHA256_ROUND((index) + 5); \
+        KAIUPDATER_SHA256_ROUND((index) + 6); \
+        KAIUPDATER_SHA256_ROUND((index) + 7); \
+    } while (false)
+
+#define KAIUPDATER_SHA256_ROUND8_SCHEDULED(index) do { \
+        KAIUPDATER_SHA256_ROUND_SCHEDULED((index) + 0); \
+        KAIUPDATER_SHA256_ROUND_SCHEDULED((index) + 1); \
+        KAIUPDATER_SHA256_ROUND_SCHEDULED((index) + 2); \
+        KAIUPDATER_SHA256_ROUND_SCHEDULED((index) + 3); \
+        KAIUPDATER_SHA256_ROUND_SCHEDULED((index) + 4); \
+        KAIUPDATER_SHA256_ROUND_SCHEDULED((index) + 5); \
+        KAIUPDATER_SHA256_ROUND_SCHEDULED((index) + 6); \
+        KAIUPDATER_SHA256_ROUND_SCHEDULED((index) + 7); \
+    } while (false)
+
+    KAIUPDATER_SHA256_ROUND8(0);
+    KAIUPDATER_SHA256_ROUND8(8);
+    KAIUPDATER_SHA256_ROUND8_SCHEDULED(16);
+    KAIUPDATER_SHA256_ROUND8_SCHEDULED(24);
+    KAIUPDATER_SHA256_ROUND8_SCHEDULED(32);
+    KAIUPDATER_SHA256_ROUND8_SCHEDULED(40);
+    KAIUPDATER_SHA256_ROUND8_SCHEDULED(48);
+    KAIUPDATER_SHA256_ROUND8_SCHEDULED(56);
+
+#undef KAIUPDATER_SHA256_ROUND8_SCHEDULED
+#undef KAIUPDATER_SHA256_ROUND8
+#undef KAIUPDATER_SHA256_ROUND_SCHEDULED
+#undef KAIUPDATER_SHA256_ROUND
 
     state_[0] += a;
     state_[1] += b;
@@ -118,13 +190,34 @@ void Sha256::transform(const std::uint8_t block[64]) {
 }
 
 void Sha256::update(std::span<const std::uint8_t> data) {
-    for (std::size_t i = 0; i < data.size(); ++i) {
-        buffer_[buffer_len_++] = data[i];
+    const std::uint8_t* input = data.data();
+    std::size_t remaining = data.size();
+
+    if (buffer_len_ != 0) {
+        const std::size_t take = std::min(64 - buffer_len_, remaining);
+        if (take != 0) {
+            std::memcpy(buffer_ + buffer_len_, input, take);
+            buffer_len_ += take;
+            input += take;
+            remaining -= take;
+        }
         if (buffer_len_ == 64) {
             transform(buffer_);
             bit_len_ += 512;
             buffer_len_ = 0;
         }
+    }
+
+    while (remaining >= 64) {
+        transform(input);
+        bit_len_ += 512;
+        input += 64;
+        remaining -= 64;
+    }
+
+    if (remaining != 0) {
+        std::memcpy(buffer_, input, remaining);
+        buffer_len_ = remaining;
     }
 }
 
@@ -197,7 +290,7 @@ bool sha256_file(const std::filesystem::path& path,
     }
 
     Sha256 hasher;
-    std::array<std::uint8_t, 65536> buf{};
+    std::array<std::uint8_t, 16384> buf{};
     while (true) {
         const std::size_t n = std::fread(buf.data(), 1, buf.size(), fp);
         if (n > 0) {
