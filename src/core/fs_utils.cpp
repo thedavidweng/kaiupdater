@@ -107,7 +107,7 @@ bool copy_file_verified(const std::filesystem::path& src,
     if (kernel_copy_failed) { std::fclose(in); std::fclose(out); std::filesystem::remove(dst, ec); out_error = "Write failure while copying file"; return false; }
 #endif
     std::vector<char> buf(256u * 1024u);
-    while (copied < src_size) {
+    while (true) {
         const std::size_t n = std::fread(buf.data(), 1, buf.size(), in);
         if (n > 0) {
             if (std::fwrite(buf.data(), 1, n, out) != n) {
