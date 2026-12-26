@@ -162,6 +162,12 @@ void test_nro_parser() {
     assert(m2.icon_size == 16);
     assert(kaiupdater::normalize_nacp_identity("\x01\x7f \tA\t\r\nB \x7f") == "a b");
 
+    auto whitespace_slot = ns2;
+    constexpr std::size_t slot0 = 0x200 + 0x38 + 16;
+    std::memcpy(whitespace_slot.data() + slot0, " \t\r\n", 4);
+    std::memcpy(whitespace_slot.data() + slot0 + 0x200, "  ", 2);
+    assert(check(whitespace_slot, None).nacp_lang_slot == 2);
+
     auto reordered = ns2; // OUN0, EXT0, LNY2
     std::memcpy(reordered.data() + extension, ns2.data() + extension + 24, 12);
     std::memcpy(reordered.data() + extension + 24, ns2.data() + extension, 12);
@@ -259,6 +265,11 @@ void test_version() {
     assert(kaiupdater::compare_versions("1.0.0-rc.1", "v1.0.0") == VersionComparison::RemoteNewer);
     assert(kaiupdater::compare_versions("1.0.0-alpha.1", "1.0.0-beta") == VersionComparison::RemoteNewer);
     assert(kaiupdater::compare_versions("1.0.0-beta.2-ns2", "v1.0.0-beta.10") == VersionComparison::RemoteNewer);
+    assert(kaiupdater::compare_versions("v1.12.3-rc.1-switch2+build42", "1.12.3-rc.2") == VersionComparison::RemoteNewer);
+    const auto long_prerelease = kaiupdater::parse_semver("1.0.0-alpha.1.2.3.4.5.6.7.8");
+    assert(long_prerelease.has_value() && long_prerelease->prerelease.size() == 9);
+    assert(kaiupdater::compare_versions("1.0.0-alpha.1.2.3.4.5.6.7.8",
+                                        "1.0.0-alpha.1.2.3.4.5.6.7.9") == VersionComparison::RemoteNewer);
     assert(kaiupdater::compare_versions("nightly", "v1.0.0") == VersionComparison::Unknown);
     assert(kaiupdater::compare_versions("1.0.0", "20261127") == VersionComparison::Unknown);
 

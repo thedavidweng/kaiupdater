@@ -8,8 +8,10 @@
 #include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 
 #if (defined(__unix__) || defined(__APPLE__)) && !defined(__SWITCH__)
 #include <sys/types.h>
@@ -29,6 +31,8 @@ constexpr std::size_t kNroHeaderMinSize = 0x80;
 constexpr std::size_t kMod0HeaderSize = 0x1C;
 constexpr std::size_t kMod0ExtensionSize = 0x0C;
 constexpr int kMod0MaxExtensions = 8;
+constexpr std::size_t kMod0ScanSize = kMod0HeaderSize + kMod0MaxExtensions * kMod0ExtensionSize;
+constexpr std::size_t kCoalescedPrefixSize = kNroHeaderMinSize + kMod0ScanSize;
 constexpr std::size_t kAsetHeaderSize = 0x38;
 constexpr std::size_t kNacpMinSize = 0x4000;
 constexpr std::size_t kNacpDisplayVersionOffset = 0x3060;
@@ -49,7 +53,7 @@ std::uint64_t read_le64(std::span<const std::uint8_t> buf, std::size_t off) {
     return v;
 }
 
-std::string read_cstr(std::span<const std::uint8_t> buf, std::size_t off, std::size_t max_len) {
+std::string_view read_cstr_view(std::span<const std::uint8_t> buf, std::size_t off, std::size_t max_len) {
     if (off >= buf.size()) {
         return {};
     }
@@ -62,7 +66,7 @@ std::string read_cstr(std::span<const std::uint8_t> buf, std::size_t off, std::s
                        buf[off + len - 1] == '\r' || buf[off + len - 1] == '\n')) {
         --len;
     }
-    return std::string(reinterpret_cast<const char*>(buf.data() + off), len);
+    return std::string_view(reinterpret_cast<const char*>(buf.data() + off), len);
 }
 
 bool validate_nro_segments(std::span<const std::uint8_t> hdr, std::uint32_t nro_size) {
@@ -155,21 +159,60 @@ bool validate_aset_sections(std::span<const std::uint8_t> aset_hdr,
     return true;
 }
 
+void assign_string_view(std::string& out, std::string_view value) {
+    out.resize(value.size());
+    if (!value.empty()) {
+        std::memcpy(out.data(), value.data(), value.size());
+    }
+}
+
+void normalize_nacp_identity_into(std::string_view raw, std::string& normalized) {
+    const auto trim_char = [](unsigned char ch) { return ch <= 0x20 || ch == 0x7F; };
+    while (!raw.empty() && trim_char(raw.front())) {
+        raw.remove_prefix(1);
+    }
+    while (!raw.empty() && trim_char(raw.back())) {
+        raw.remove_suffix(1);
+    }
+
+    normalized.clear();
+    normalized.resize(raw.size());
+    char* out = normalized.data();
+    std::size_t out_len = 0;
+    bool pending_space = false;
+    for (char ch : raw) {
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            pending_space = true;
+            continue;
+        }
+        if (pending_space && out_len != 0) {
+            out[out_len++] = ' ';
+        }
+        pending_space = false;
+        out[out_len++] = ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch;
+    }
+    normalized.resize(out_len);
+}
+
 void parse_nacp_fields(std::span<const std::uint8_t> nacp, NroMetadata& meta) {
     for (std::size_t i = 0; i < 16; ++i) {
         const std::size_t entry_off = i * 0x300u;
-        const std::string name = read_cstr(nacp, entry_off, 0x200u);
-        const std::string author = read_cstr(nacp, entry_off + 0x200u, 0x100u);
+        if (nacp[entry_off] == 0 && nacp[entry_off + 0x200u] == 0) {
+            continue;
+        }
+        const std::string_view name = read_cstr_view(nacp, entry_off, 0x200u);
+        const std::string_view author = read_cstr_view(nacp, entry_off + 0x200u, 0x100u);
         if (!name.empty() || !author.empty()) {
             meta.nacp_lang_slot = static_cast<int>(i);
-            meta.title = name;
-            meta.author = author;
-            meta.normalized_title = normalize_nacp_identity(name);
-            meta.normalized_author = normalize_nacp_identity(author);
+            assign_string_view(meta.title, name);
+            assign_string_view(meta.author, author);
+            normalize_nacp_identity_into(name, meta.normalized_title);
+            normalize_nacp_identity_into(author, meta.normalized_author);
             break;
         }
     }
-    meta.display_version = read_cstr(nacp, kNacpDisplayVersionOffset, kNacpDisplayVersionSize);
+    assign_string_view(meta.display_version,
+                       read_cstr_view(nacp, kNacpDisplayVersionOffset, kNacpDisplayVersionSize));
     meta.valid_nacp = true;
 }
 
@@ -203,17 +246,18 @@ void set_error(NroMetadata& meta, NroParseErrorCode code, const char* message) {
     meta.error = message;
 }
 
-template <typename Read>
-void parse_nro(Read read, NroMetadata& meta) {
+template <typename ReadSpan>
+void parse_nro(ReadSpan read_span, NroMetadata& meta) {
     using enum NroParseErrorCode;
 
     if (meta.file_size < kNroHeaderMinSize) {
         return set_error(meta, TooSmall, "File smaller than NRO header");
     }
-    std::array<std::uint8_t, kNroHeaderMinSize> hdr;
-    if (!read(0, hdr)) {
+    const auto hdr_read = read_span(0, kNroHeaderMinSize);
+    if (!hdr_read.has_value()) {
         return set_error(meta, ReadFailed, "Failed reading NRO header");
     }
+    const std::span<const std::uint8_t> hdr = *hdr_read;
 
     const std::uint32_t nro_size = read_le32(hdr, 0x18);
     if (read_le32(hdr, 0x10) != kNroMagic) {
@@ -231,12 +275,12 @@ void parse_nro(Read read, NroMetadata& meta) {
         if (mod_offset >= nro_size || nro_size - mod_offset < kMod0HeaderSize) {
             return set_error(meta, InvalidMod0Offset, "Invalid MOD0 offset");
         }
-        std::array<std::uint8_t, kMod0HeaderSize + kMod0MaxExtensions * kMod0ExtensionSize> mod0;
-        const auto mod = std::span(mod0).first(std::min<std::size_t>(mod0.size(), nro_size - mod_offset));
-        if (!read(mod_offset, mod)) {
+        const auto mod_size = std::min<std::size_t>(kMod0ScanSize, nro_size - mod_offset);
+        const auto mod_read = read_span(mod_offset, mod_size);
+        if (!mod_read.has_value()) {
             return set_error(meta, ReadFailed, "Failed reading MOD0 header");
         }
-        if (!parse_mod0_span(mod, meta)) {
+        if (!parse_mod0_span(*mod_read, meta)) {
             return set_error(meta, InvalidMod0Header, "Invalid MOD0 header");
         }
     }
@@ -248,13 +292,14 @@ void parse_nro(Read read, NroMetadata& meta) {
     if (aset_size == 0) {
         return;
     }
-    std::array<std::uint8_t, kAsetHeaderSize> aset;
-    if (aset_size < aset.size()) {
+    if (aset_size < kAsetHeaderSize) {
         return set_error(meta, InvalidAsetHeader, "Invalid ASET header");
     }
-    if (!read(nro_size, aset)) {
+    const auto aset_read = read_span(nro_size, kAsetHeaderSize);
+    if (!aset_read.has_value()) {
         return set_error(meta, ReadFailed, "Failed reading ASET header");
     }
+    const std::span<const std::uint8_t> aset = *aset_read;
     if (read_le32(aset, 0) != kAsetMagic || read_le32(aset, 4) != 0) {
         return set_error(meta, InvalidAsetHeader, "Invalid ASET header");
     }
@@ -270,11 +315,11 @@ void parse_nro(Read read, NroMetadata& meta) {
         meta.icon_size = icon_sz;
     }
     if (nacp_sz != 0) {
-        std::vector<std::uint8_t> nacp(kNacpMinSize);
-        if (!read(nro_size + nacp_off, nacp)) {
+        const auto nacp = read_span(nro_size + nacp_off, kNacpMinSize);
+        if (!nacp.has_value()) {
             return set_error(meta, InvalidNacpRead, "Failed reading NACP data");
         }
-        parse_nacp_fields(nacp, meta);
+        parse_nacp_fields(*nacp, meta);
     }
 }
 
@@ -301,35 +346,20 @@ const char* nro_parse_error_code_string(NroParseErrorCode code) {
 }
 
 std::string normalize_nacp_identity(std::string_view raw) {
-    const auto trim_char = [](unsigned char ch) { return ch <= 0x20 || ch == 0x7F; };
-    while (!raw.empty() && trim_char(raw.front())) {
-        raw.remove_prefix(1);
-    }
-    while (!raw.empty() && trim_char(raw.back())) {
-        raw.remove_suffix(1);
-    }
-
     std::string normalized;
-    normalized.reserve(raw.size());
-    for (char ch : raw) {
-        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
-            if (normalized.back() != ' ') {
-                normalized.push_back(' ');
-            }
-        } else {
-            normalized.push_back(ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch - 'A' + 'a') : ch);
-        }
-    }
+    normalize_nacp_identity_into(raw, normalized);
     return normalized;
 }
 
 NroMetadata parse_nro_memory(std::span<const std::uint8_t> bytes) {
     NroMetadata meta;
     meta.file_size = bytes.size();
-    parse_nro([bytes](std::uint64_t offset, std::span<std::uint8_t> out) {
-        const auto source = bytes.subspan(static_cast<std::size_t>(offset), out.size());
-        std::copy(source.begin(), source.end(), out.begin());
-        return true;
+    parse_nro([bytes](std::uint64_t offset, std::size_t size)
+        -> std::optional<std::span<const std::uint8_t>> {
+        if (offset > bytes.size() || size > bytes.size() - static_cast<std::size_t>(offset)) {
+            return std::nullopt;
+        }
+        return bytes.subspan(static_cast<std::size_t>(offset), size);
     }, meta);
     return meta;
 }
@@ -342,6 +372,62 @@ struct NroFileCloser {
             std::fclose(f);
         }
     }
+};
+
+// Spans are reused by the next read; parse_nro consumes each span before reading again.
+class FileSpanReader {
+public:
+    FileSpanReader(std::FILE* fp, std::uint64_t file_size)
+        : fp_(fp), file_size_(file_size) {}
+
+    std::optional<std::span<const std::uint8_t>> read(std::uint64_t offset, std::size_t size) {
+        if (offset > file_size_ || size > file_size_ - offset) {
+            return std::nullopt;
+        }
+        if (size <= small_storage_.size()) {
+            if (offset >= small_offset_ && offset - small_offset_ <= small_size_) {
+                const std::uint64_t window_pos = offset - small_offset_;
+                if (size <= small_size_ - window_pos) {
+                    return std::span<const std::uint8_t>(small_storage_.data() + window_pos, size);
+                }
+            }
+            return read_small(offset, size);
+        }
+        return read_large(offset, size);
+    }
+
+private:
+    std::optional<std::span<const std::uint8_t>> read_small(std::uint64_t offset, std::size_t size) {
+        const std::size_t read_size = offset == 0
+            ? static_cast<std::size_t>(std::min<std::uint64_t>(file_size_, small_storage_.size()))
+            : size;
+        if (!seek_file_u64(fp_, offset, file_size_)) {
+            return std::nullopt;
+        }
+        const std::size_t bytes_read = std::fread(small_storage_.data(), 1, read_size, fp_);
+        if (bytes_read < size) {
+            return std::nullopt;
+        }
+        small_offset_ = offset;
+        small_size_ = bytes_read;
+        return std::span<const std::uint8_t>(small_storage_.data(), size);
+    }
+
+    std::optional<std::span<const std::uint8_t>> read_large(std::uint64_t offset, std::size_t size) {
+        large_storage_.resize(size);
+        if (!seek_file_u64(fp_, offset, file_size_) ||
+            std::fread(large_storage_.data(), 1, size, fp_) != size) {
+            return std::nullopt;
+        }
+        return std::span<const std::uint8_t>(large_storage_.data(), size);
+    }
+
+    std::FILE* fp_;
+    std::uint64_t file_size_;
+    std::array<std::uint8_t, kCoalescedPrefixSize> small_storage_{};
+    std::uint64_t small_offset_ = 0;
+    std::uint64_t small_size_ = 0;
+    std::vector<std::uint8_t> large_storage_;
 };
 
 } // namespace
@@ -363,9 +449,9 @@ NroMetadata parse_nro_file(const std::filesystem::path& path) {
         return meta;
     }
 
-    parse_nro([&](std::uint64_t offset, std::span<std::uint8_t> out) {
-        return seek_file_u64(fp.get(), offset, file_size) &&
-               std::fread(out.data(), 1, out.size(), fp.get()) == out.size();
+    FileSpanReader reader(fp.get(), file_size);
+    parse_nro([&reader](std::uint64_t offset, std::size_t size) {
+        return reader.read(offset, size);
     }, meta);
     return meta;
 }
