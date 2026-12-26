@@ -314,6 +314,64 @@ void test_candidate_rejections(const std::filesystem::path& build_dir) {
     }
 }
 
+void test_nested_error_paths() {
+    std::uint64_t epoch = 0;
+    assert(parse_rfc3339_utc_epoch("2024-02-29T23:59:59Z", epoch) && epoch == 1709251199);
+    assert(parse_rfc3339_utc_epoch("2000-02-29T00:00:00Z", epoch) && epoch == 951782400);
+    assert(!parse_rfc3339_utc_epoch("2023-02-29T00:00:00Z", epoch));
+    assert(!parse_rfc3339_utc_epoch("2100-02-29T00:00:00Z", epoch));
+
+    const auto parse_error = [](std::string json) {
+        CatalogSnapshot snapshot;
+        std::string error;
+        assert(!parse_and_validate_catalog_json(json, snapshot, error));
+        return error;
+    };
+
+    std::string unicode_title;
+    for (int i = 0; i < 512; ++i) unicode_title += "é";
+    auto unicode_valid = catalog_json(kOneHourOld, kOneHourOld);
+    replace_once(unicode_valid, "\"title\":\"Fixture\"", "\"title\":\"" + unicode_title + "\"");
+    {
+        CatalogSnapshot unicode_snapshot;
+        std::string unicode_error;
+        assert(parse_and_validate_catalog_json(unicode_valid, unicode_snapshot, unicode_error));
+    }
+
+    auto unicode_invalid = unicode_valid;
+    replace_once(unicode_invalid, unicode_title, unicode_title + "é");
+    assert(parse_error(unicode_invalid) == "packages[0].title: invalid string");
+
+    auto embedded_nul = catalog_json(kOneHourOld, kOneHourOld);
+    replace_once(embedded_nul, "\"title\":\"Fixture\"", "\"title\":\"\\u0000\"");
+    assert(parse_error(embedded_nul) == "packages[0].title: invalid string");
+
+    auto invalid_alias = catalog_json(kOneHourOld, kOneHourOld);
+    replace_once(invalid_alias, "\"normalized_title\":\"former name\"", "\"normalized_title\":7");
+    assert(parse_error(invalid_alias) == "packages[0].identity_aliases[0].normalized_title: invalid string");
+
+    auto duplicate_package_key = catalog_json(kOneHourOld, kOneHourOld);
+    replace_once(duplicate_package_key, "\"release_title\":\"\"", "\"release_title\":\"\",\"release_title\":\"\"");
+    assert(parse_error(duplicate_package_key) == "packages[0].: expected an object with unique catalog v1 fields");
+
+    auto duplicate_root_key = catalog_json(kOneHourOld, kOneHourOld);
+    replace_once(duplicate_root_key, "\"schema_version\":1", "\"schema_version\":1,\"schema_version\":1");
+    assert(parse_error(duplicate_root_key) == "catalog.: expected an object with unique catalog v1 fields");
+
+    auto invalid_manual_target = catalog_json(kOneHourOld, kOneHourOld);
+    invalid_manual_target.insert(invalid_manual_target.size() - 1,
+        R"(,"manual_updates":[{"repo_slug":"team/example","github_repo_id":77,"reason":"Requires manual install.","targets":["switch/../example.nro"]}])");
+    assert(parse_error(invalid_manual_target) == "catalog.manual_updates[0].targets: expected unique normalized SD NRO paths");
+
+    const std::string shuffled_root = R"({"manual_updates":[],"kaihen":{},"packages":[)" +
+        package_json("fixture-a", kOneHourOld) + R"(],"generated_at":")" + std::string(kOneHourOld) +
+        R"(","schema_version":1})";
+    CatalogSnapshot snapshot;
+    std::string error;
+    assert(parse_and_validate_catalog_json(shuffled_root, snapshot, error));
+    assert(snapshot.packages.size() == 1 && snapshot.packages.front().package_id == "fixture-a");
+}
+
 void test_freshness(const std::filesystem::path& build_dir) {
     ScratchDirectory temp(build_dir);
     MockHttpClient http;
@@ -381,6 +439,7 @@ int main(int argc, char** argv) {
     test_snapshot_precedence(build_dir);
     test_conditional_refresh(build_dir);
     test_candidate_rejections(build_dir);
+    test_nested_error_paths();
     test_freshness(build_dir);
     std::puts("Catalog client tests passed.");
 }
