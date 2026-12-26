@@ -14,19 +14,15 @@ import sys
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
 from tools.catalog.asset_inspector import (
-    _DIRECT_ASSET_SUFFIXES,
     _asset_eligible,
-    _extract_single_nro,
     _inspect_asset,
-    _nro_is_switch2,
     _partition_assets,
-    _zip_kind,
     classify_zip_names,
 )
 from tools.catalog.discovery_provider import (
@@ -40,22 +36,12 @@ from tools.catalog.discovery_provider import (
     ReleaseSummary,
     RepoMetadata,
     RepoMetadataProvider,
-    _metadata_from_payload,
-    _note_rate_limit,
-    _write_bounded,
-    _zip_member_names,
 )
-from tools.catalog.eligibility import check_repo_and_asset_eligibility
+from tools.catalog.eligibility import check_repo_and_asset_eligibility, repo_slug_key, same_repo_slug
 from tools.catalog.feed_parser import (
     FeedEntry,
     GithubRef,
-    _first_link,
-    _header_key,
-    _is_separator,
     _ref_from_full_name,
-    _slug_ok,
-    _split_row,
-    _strip_markup,
     normalize_github_url,
     package_id_for,
     parse_feed_markdown,
@@ -77,15 +63,7 @@ class DiscoveryReport:
     warnings: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "proposed_additions": self.proposed_additions,
-            "proposed_renames": self.proposed_renames,
-            "trust_alerts": self.trust_alerts,
-            "manual_override_candidates": self.manual_override_candidates,
-            "skipped": self.skipped,
-            "skipped_non_github": self.skipped_non_github,
-            "warnings": self.warnings,
-        }
+        return asdict(self)
 
 
 @dataclass
@@ -185,21 +163,23 @@ def reconcile_pr_state(
         if rid in pr_by_id and pr_by_id[rid] != base_by_id.get(rid) and main_item == base_by_id.get(rid):
             chosen = dict(pr_by_id[rid])
         slug = str(chosen.get("repo_slug", ""))
-        if slug.lower() in blocked:
+        slug_key = repo_slug_key(slug)
+        if slug_key in blocked:
             continue
         pkg_id = str(chosen.get("package_id", ""))
         if pkg_id in taken_ids:
             pkg_id = package_id_for(pkg_id, slug.partition("/")[2] or pkg_id, taken_ids)
             chosen["package_id"] = pkg_id
         taken_ids.add(pkg_id)
-        known_slugs.add(slug.lower())
+        known_slugs.add(slug_key)
         reconciled_entries.append(chosen)
 
     for rid, pr_item in pr_by_id.items():
         if rid in base_by_id or rid in main_by_id:
             continue
         slug = str(pr_item.get("repo_slug", ""))
-        if slug.lower() in blocked or slug.lower() in known_slugs:
+        slug_key = repo_slug_key(slug)
+        if slug_key in blocked or slug_key in known_slugs:
             continue
         chosen = dict(pr_item)
         pkg_id = str(chosen.get("package_id", ""))
@@ -207,7 +187,7 @@ def reconcile_pr_state(
             pkg_id = package_id_for(pkg_id or slug, slug.partition("/")[2] or "package", taken_ids)
             chosen["package_id"] = pkg_id
         taken_ids.add(pkg_id)
-        known_slugs.add(slug.lower())
+        known_slugs.add(slug_key)
         reconciled_entries.append(chosen)
 
     reconciled_entries.sort(key=lambda item: item.get("package_id", ""))
@@ -269,7 +249,7 @@ def discover(
         if not (
             isinstance(entry, dict)
             and isinstance(entry.get("repo_slug"), str)
-            and entry["repo_slug"].lower() in blocked
+            and repo_slug_key(entry["repo_slug"]) in blocked
         )
     ]
 
@@ -282,7 +262,7 @@ def discover(
     updated: list[dict[str, Any]] = []
     for audited, local_report in _ordered_parallel(entries, workers, audit_one):
         _merge_report(report, local_report)
-        if isinstance(audited, dict) and isinstance(audited.get("repo_slug"), str) and audited["repo_slug"].lower() in blocked:
+        if isinstance(audited, dict) and isinstance(audited.get("repo_slug"), str) and repo_slug_key(audited["repo_slug"]) in blocked:
             continue
         updated.append(audited)
 
@@ -292,7 +272,7 @@ def discover(
         if isinstance(item, dict) and isinstance(item.get("github_repo_id"), int)
     }
     known_slugs = {
-        item["repo_slug"].lower()
+        repo_slug_key(item["repo_slug"])
         for item in updated
         if isinstance(item, dict) and isinstance(item.get("repo_slug"), str)
     }
@@ -323,13 +303,14 @@ def discover(
         addition = dict(assessment.addition)
         repo_id = addition["github_repo_id"]
         slug = str(addition["repo_slug"])
-        if repo_id in known_ids or slug.lower() in known_slugs:
+        slug_key = repo_slug_key(slug)
+        if repo_id in known_ids or slug_key in known_slugs:
             continue
         if addition["package_id"] in taken_ids:
             addition["package_id"] = package_id_for(assessment.feed_name, assessment.repo_name, taken_ids)
         taken_ids.add(addition["package_id"])
         known_ids.add(repo_id)
-        known_slugs.add(slug.lower())
+        known_slugs.add(slug_key)
         report.proposed_additions.append(addition)
 
     additions = list(report.proposed_additions)
@@ -362,7 +343,7 @@ def discover(
             }
             for item in merged
             if item["github_repo_id"] in base_by_id
-            and item["repo_slug"].lower() != str(base_by_id[item["github_repo_id"]].get("repo_slug", "")).lower()
+            and not same_repo_slug(item["repo_slug"], str(base_by_id[item["github_repo_id"]].get("repo_slug", "")))
         ]
     return document, report
 
@@ -382,7 +363,7 @@ def _audit_existing(
     needs_id_lookup = (
         by_slug is None
         or by_slug.github_repo_id != repo_id
-        or by_slug.full_name.lower() != slug.lower()
+        or not same_repo_slug(by_slug.full_name, slug)
     )
     by_id = provider.repo_by_id(repo_id) if needs_id_lookup else None
 
@@ -400,7 +381,7 @@ def _audit_existing(
             }
         )
 
-    if by_id is not None and by_id.github_repo_id == repo_id and by_id.full_name.lower() != slug.lower():
+    if by_id is not None and by_id.github_repo_id == repo_id and not same_repo_slug(by_id.full_name, slug):
         new_ref = normalize_github_url(by_id.html_url) or _ref_from_full_name(by_id.full_name)
         if new_ref is not None:
             renamed = dict(entry)
@@ -474,11 +455,12 @@ def _consider_feed(
         report.skipped.append({"name": feed.name, "repo_slug": slug, "reason": reason})
         return assessment
 
-    if slug.lower() in blocked:
-        report.skipped.append({"name": feed.name, "repo_slug": slug, "reason": blocked[slug.lower()]})
+    slug_key = repo_slug_key(slug)
+    if slug_key in blocked:
+        report.skipped.append({"name": feed.name, "repo_slug": slug, "reason": blocked[slug_key]})
         return assessment
 
-    if slug.lower() in known_slugs:
+    if slug_key in known_slugs:
         return assessment
 
     metadata = provider.repo_by_slug(feed.ref.owner, feed.ref.repo)

@@ -21,8 +21,8 @@ import zlib
 
 from tools.catalog import eligibility, schema_validator
 from tools.catalog.github_api import (
-    ASSET_HOSTS, CHUNK_SIZE, MAX_ARTIFACT_BYTES, Asset, GitHubClient, GitHubError,
-    Release, Repository, require_https_host,
+    ASSET_HOSTS, MAX_ARTIFACT_BYTES, Asset, GitHubClient, GitHubError,
+    Release, Repository, copy_bounded_and_hash, require_https_host,
 )
 
 MAX_DIGESTLESS_REVALIDATE_SECONDS = 86400
@@ -31,7 +31,8 @@ MAX_ZIP_BYTES = 512 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
 KAIHEN_SLUG = "ouncebrew/kaihen"
 KAIHEN_REPO_ID = 1456836355
-HEX_SHA256 = re.compile(r"[0-9a-fA-F]{64}")
+GNU_SHA256_LINE = re.compile(r"([a-fA-F0-9]{64})\s+\*?(.+)")
+BSD_SHA256_LINE = re.compile(r"SHA256\s*\((.+)\)\s*=\s*([a-fA-F0-9]{64})")
 
 
 class InvalidArtifact(ValueError):
@@ -50,7 +51,7 @@ def upstream_sha256(asset: Asset) -> str:
     if not asset.digest:
         return ""
     algorithm, _, digest = asset.digest.partition(":")
-    if algorithm != "sha256" or not HEX_SHA256.fullmatch(digest):
+    if algorithm != "sha256" or not eligibility.is_sha256_hex(digest):
         raise InvalidArtifact("invalid upstream SHA-256")
     return digest.lower()
 
@@ -58,7 +59,7 @@ def upstream_sha256(asset: Asset) -> str:
 def verify_repo(repo: Repository | GitHubError, slug: str, repo_id: int) -> Repository:
     if isinstance(repo, GitHubError):
         raise repo
-    if repo.database_id != repo_id or repo.full_name.lower() != slug.lower():
+    if repo.database_id != repo_id or not eligibility.same_repo_slug(repo.full_name, slug):
         raise InvalidArtifact(f"reviewed identity mismatch (upstream {repo.full_name}, ID {repo.database_id})")
     if repo.disabled:
         raise InvalidArtifact("repository is disabled")
@@ -98,13 +99,13 @@ def manifest_hashes(text: str, manifest: Asset, asset: Asset) -> set[str]:
     hashes = set()
     for line in text.splitlines():
         line = line.strip()
-        gnu = re.fullmatch(r"([a-fA-F0-9]{64})\s+\*?(.+)", line)
-        bsd = re.fullmatch(r"SHA256\s*\((.+)\)\s*=\s*([a-fA-F0-9]{64})", line)
+        gnu = GNU_SHA256_LINE.fullmatch(line)
+        bsd = BSD_SHA256_LINE.fullmatch(line)
         if gnu and gnu[2].removeprefix("./") == asset.name:
             hashes.add(gnu[1].lower())
         elif bsd and bsd[1].removeprefix("./") == asset.name:
             hashes.add(bsd[2].lower())
-        elif manifest.name.lower() == asset.name.lower() + ".sha256" and HEX_SHA256.fullmatch(line):
+        elif manifest.name.lower() == asset.name.lower() + ".sha256" and eligibility.is_sha256_hex(line):
             hashes.add(line.lower())
     if manifest.name.lower() == asset.name.lower() + ".sha256" and not hashes:
         raise InvalidArtifact("asset checksum file has no valid SHA-256")
@@ -125,19 +126,13 @@ def verified_download(client: GitHubClient, asset: Asset, path: Path, expected: 
 
 
 def member_hash(archive: zipfile.ZipFile, info: zipfile.ZipInfo, output=None) -> str:
-    digest = hashlib.sha256()
-    size = 0
     with archive.open(info) as member:
-        while chunk := member.read(CHUNK_SIZE):
-            size += len(chunk)
-            if size > info.file_size or size > MAX_ZIP_BYTES:
-                raise InvalidArtifact("ZIP member exceeds its allowed size")
-            digest.update(chunk)
-            if output is not None:
-                output.write(chunk)
+        size, digest, within_cap = copy_bounded_and_hash(member, output, min(info.file_size, MAX_ZIP_BYTES))
+    if not within_cap:
+        raise InvalidArtifact("ZIP member exceeds its allowed size")
     if size != info.file_size:
         raise InvalidArtifact("incomplete ZIP member")
-    return digest.hexdigest()
+    return digest
 
 
 def regular_zip_members(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
@@ -203,7 +198,10 @@ class Inspector:
             return None
         if digest:
             return item
-        age = self.now - datetime.fromisoformat(item["verified_at"].replace("Z", "+00:00"))
+        verified_at = eligibility.parse_rfc3339_utc(item.get("verified_at"))
+        if verified_at is None:
+            return None
+        age = self.now - verified_at
         if 0 <= age.total_seconds() < MAX_DIGESTLESS_REVALIDATE_SECONDS:
             return item
         return None
@@ -340,7 +338,7 @@ def refresh_package(source: dict, override: dict, repo: Repository | GitHubError
         report(slug, exc)
         if exc.transient and previous is not None and (
             previous["github_repo_id"] == source["github_repo_id"]
-            and previous["repo_slug"].lower() == slug.lower()
+            and eligibility.same_repo_slug(previous["repo_slug"], slug)
         ):
             return previous
     return None
@@ -355,7 +353,7 @@ def catalog_document(now: datetime, packages: list) -> dict:
     # Keep the v1 envelope required by previously deployed clients.
     return {"schema_version": 1, "generated_at": timestamp(now), "packages": packages,
             "kaihen": {"repo_slug": KAIHEN_SLUG, "github_repo_id": KAIHEN_REPO_ID,
-                       "canonical_repo_url": f"https://github.com/{KAIHEN_SLUG}", "releases": []}}
+                       "canonical_repo_url": eligibility.canonical_repo_url(KAIHEN_SLUG), "releases": []}}
 
 
 def refresh(sources: dict, rules: dict, previous: dict, inspector: Inspector, *, workers: int = 1) -> dict:
@@ -363,7 +361,7 @@ def refresh(sources: dict, rules: dict, previous: dict, inspector: Inspector, *,
     approved = []
     manual = []
     for source in sources["sources"]:
-        slug = source["repo_slug"].lower()
+        slug = eligibility.repo_slug_key(source["repo_slug"])
         override = {**overrides.get(slug, {}), **overrides.get(source["package_id"], {})}
         if slug in rules.get("excluded_repos", {}) or override.get("excluded", False):
             continue

@@ -1,9 +1,7 @@
 """Validate catalog schema, source registry, overrides, and v1/catalog.json.
 
-Python standard library only. Semantic checks cover every structural rule the
-JSON Schema cannot express by itself: slug/URL agreement, sort order,
-uniqueness, ZIP conditionals, host allowlists, and
-uniform eligibility.
+Python standard library only. Semantic checks cover structural rules the JSON
+Schema cannot express: slug/URL agreement, ordering, uniqueness, ZIP rules, hosts, and eligibility.
 """
 
 from __future__ import annotations
@@ -12,15 +10,13 @@ import argparse
 import json
 import re
 import sys
-from datetime import datetime
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from tools.catalog.eligibility import (
-    check_repo_and_asset_eligibility,
-    is_authorized_nro_target,
-    normalize_sd_rel_path,
+    RFC3339_RE, REPO_SLUG_RE, REPO_URL_RE, check_repo_and_asset_eligibility,
+    is_repo_slug, is_sha256_hex, normalized_authorized_nro_target, parse_https_url,
+    parse_rfc3339_utc, repo_url_matches_slug, url_host_allowed,
 )
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -28,16 +24,11 @@ SCHEMA_PATH = REPO_ROOT / "catalog" / "schema" / "v1.schema.json"
 SOURCES_PATH = REPO_ROOT / "catalog" / "sources.json"
 OVERRIDES_PATH = REPO_ROOT / "catalog" / "overrides.json"
 
-RFC3339_UTC = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
-SHA256 = re.compile(r"^[0-9a-f]{64}$")
+RFC3339_UTC = RFC3339_RE
 PACKAGE_ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
-REPO_SLUG = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-REPO_URL = re.compile(r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
-ASSET_HOSTS = frozenset({
-    "github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-})
+REPO_SLUG = REPO_SLUG_RE
+REPO_URL = REPO_URL_RE
+ASSET_HOSTS = frozenset({"github.com", "objects.githubusercontent.com", "release-assets.githubusercontent.com"})
 CHANNELS = frozenset({"stable", "prerelease", "rolling"})
 OVERRIDE_INSTALL_TYPES = frozenset({"nro", "single_nro_zip", "managed_resource_zip"})
 MAX_ASSET_BYTES = 536_870_912
@@ -46,77 +37,37 @@ MIN_ZIP_NRO_BYTES = 128
 CATALOG_REQUIRED_KEYS = frozenset({"schema_version", "generated_at", "packages", "kaihen"})
 CATALOG_TOP_KEYS = CATALOG_REQUIRED_KEYS | {"manual_updates"}
 PACKAGE_KEYS = frozenset({
-    "package_id",
-    "github_repo_id",
-    "repo_slug",
-    "canonical_repo_url",
-    "title",
-    "author",
-    "normalized_title",
-    "normalized_author",
-    "nacp_version",
-    "nacp_lang_slot",
-    "release_id",
-    "release_tag",
-    "release_title",
-    "published_at",
-    "channel",
-    "install_type",
-    "platform",
-    "oun0_version",
-    "abi_revision",
-    "default_target_rel",
-    "identity_aliases",
-    "asset",
-    "zip_nro",
+    "package_id", "github_repo_id", "repo_slug", "canonical_repo_url", "title", "author",
+    "normalized_title", "normalized_author", "nacp_version", "nacp_lang_slot", "release_id",
+    "release_tag", "release_title", "published_at", "channel", "install_type", "platform",
+    "oun0_version", "abi_revision", "default_target_rel", "identity_aliases", "asset", "zip_nro",
     "last_verified_at",
 })
 PACKAGE_REQUIRED = PACKAGE_KEYS - {"identity_aliases", "zip_nro"}
-ASSET_KEYS = frozenset({
-    "id",
-    "name",
-    "download_url",
-    "size",
-    "sha256",
-    "updated_at",
-    "upstream_digest_verified",
-})
+ASSET_KEYS = frozenset({"id", "name", "download_url", "size", "sha256", "updated_at", "upstream_digest_verified"})
 ZIP_KEYS = frozenset({"member_path", "size", "sha256"})
 ALIAS_KEYS = frozenset({"normalized_title", "normalized_author"})
 KAIHEN_KEYS = frozenset({"repo_slug", "github_repo_id", "canonical_repo_url", "releases"})
-SOURCE_KEYS = frozenset({
-    "package_id",
-    "github_repo_id",
-    "repo_slug",
-    "canonical_repo_url",
-    "added_at",
-    "notes",
-})
+SOURCE_KEYS = frozenset({"package_id", "github_repo_id", "repo_slug", "canonical_repo_url", "added_at", "notes"})
+SOURCE_REQUIRED = SOURCE_KEYS - {"notes"}
+SOURCES_TOP_KEYS = frozenset({"schema_version", "sources"})
+OVERRIDES_TOP_KEYS = frozenset({"schema_version", "overrides", "excluded_repos"})
+EXCLUDED_REPO_KEYS = frozenset({"reason"})
 OVERRIDE_KEYS = frozenset({
-    "asset_glob",
-    "channel",
-    "install_type",
-    "zip_nro_member",
-    "default_target_rel",
-    "identity_aliases",
-    "excluded",
-    "exclusion_reason",
-    "managed_resource_layout",
-    "manual_update",
+    "asset_glob", "channel", "install_type", "zip_nro_member", "default_target_rel", "identity_aliases",
+    "excluded", "exclusion_reason", "managed_resource_layout", "manual_update",
 })
 FORBIDDEN_OVERRIDE_KEYS = frozenset({
-    "sha256",
-    "download_url",
-    "version",
-    "description",
-    "body",
-    "release_notes",
-    "historical_assets",
-    "nacp_version",
-    "asset",
-    "size",
+    "sha256", "download_url", "version", "description", "body", "release_notes", "historical_assets",
+    "nacp_version", "asset", "size",
 })
 SD_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+MANUAL_UPDATE_KEYS = frozenset({"repo_slug", "github_repo_id", "reason", "targets"})
+MANUAL_UPDATE_RULE_KEYS = frozenset({"reason", "targets"})
+DOWNLOAD_URL_FAST = re.compile(
+    r"^https://(?:github\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com)/"
+    r"[A-Za-z0-9._~!$&'()*+,;=:@/-]+$"
+)
 
 
 class ValidationError(Exception):
@@ -153,32 +104,50 @@ def _require_object(value: Any, label: str, errors: list[str]) -> dict[str, Any]
     return value
 
 
-def _unknown_keys(obj: dict[str, Any], allowed: frozenset[str]) -> list[str]:
-    return sorted(set(obj) - allowed)
+def _key_errors(obj: dict[str, Any], allowed: frozenset[str],
+                required: frozenset[str] | None = None) -> tuple[list[str], list[str]]:
+    keys = obj.keys()
+    wanted = allowed if required is None else required
+    extra = [] if keys <= allowed else sorted(keys - allowed)
+    missing = [] if wanted <= keys else sorted(wanted - keys)
+    return extra, missing
+
+
+def _check_keys(obj: dict[str, Any], allowed: frozenset[str], required: frozenset[str],
+                path: str, errors: list[str]) -> None:
+    extra, missing = _key_errors(obj, allowed, required)
+    if extra:
+        _err(errors, path, f"unknown fields {extra}")
+    if missing:
+        _err(errors, path, f"missing fields {missing}")
+
+
+def _duplicate_and_order(values: list[str]) -> tuple[bool, bool]:
+    in_order = True
+    adjacent_duplicate = False
+    for index in range(1, len(values)):
+        if values[index] < values[index - 1]:
+            in_order = False
+            break
+        if values[index] == values[index - 1]:
+            adjacent_duplicate = True
+    if in_order:
+        return adjacent_duplicate, True
+    return len(values) != len(set(values)), False
 
 
 def _check_rfc3339(value: Any, path: str, errors: list[str]) -> None:
+    if parse_rfc3339_utc(value) is not None:
+        return
     if not isinstance(value, str) or RFC3339_UTC.fullmatch(value) is None:
         _err(errors, path, "must be an RFC3339 UTC timestamp YYYY-MM-DDTHH:MM:SSZ")
-        return
-    try:
-        datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
-    except ValueError:
+    else:
         _err(errors, path, "is not a real UTC timestamp")
 
 
 def _check_sha256(value: Any, path: str, errors: list[str]) -> None:
-    if not isinstance(value, str) or SHA256.fullmatch(value) is None:
+    if not is_sha256_hex(value, lowercase_only=True):
         _err(errors, path, "must be 64 lowercase hex characters")
-
-
-def _normalized_sd_file(value: str) -> bool:
-    if not value or "\\" in value or value.startswith("/") or ":" in value:
-        return False
-    parts = value.split("/")
-    if any(SD_SEGMENT.fullmatch(part) is None for part in parts):
-        return False
-    return True
 
 
 def _archive_nro_member(value: str) -> bool:
@@ -192,20 +161,14 @@ def _archive_nro_member(value: str) -> bool:
     return all(SD_SEGMENT.fullmatch(part) is not None for part in parts)
 
 
-def _urls_match_slug(repo_slug: str, canonical_repo_url: str) -> bool:
-    if REPO_SLUG.fullmatch(repo_slug) is None or REPO_URL.fullmatch(canonical_repo_url) is None:
-        return False
-    expected = "https://github.com/" + repo_slug
-    return canonical_repo_url.lower() == expected.lower()
-
-
 def _check_download_url(value: Any, path: str, errors: list[str]) -> None:
     if not isinstance(value, str) or not value.startswith("https://"):
         _err(errors, path, "must be an https URL")
         return
-    parts = urlsplit(value)
-    host = parts.hostname or ""
-    if host not in ASSET_HOSTS or parts.scheme != "https" or not parts.path or parts.path == "/":
+    if DOWNLOAD_URL_FAST.fullmatch(value) is not None:
+        return
+    parts = parse_https_url(value)
+    if parts is None or not url_host_allowed(parts, ASSET_HOSTS) or not parts.path or parts.path == "/":
         _err(errors, path, "host is not an approved GitHub release host")
         return
     if parts.username or parts.password or parts.fragment:
@@ -229,13 +192,7 @@ def validate_schema_document(document: Any) -> list[str]:
     if not isinstance(defs, dict):
         _err(errors, "schema.$defs", "must define catalog types")
         return errors
-    for name in (
-        "CatalogPackageRecord",
-        "CatalogManualUpdate",
-        "CatalogAsset",
-        "ZipNro",
-        "KaihenMetadata",
-    ):
+    for name in ("CatalogPackageRecord", "CatalogManualUpdate", "CatalogAsset", "ZipNro", "KaihenMetadata"):
         entry = defs.get(name)
         if not isinstance(entry, dict) or entry.get("additionalProperties") is not False:
             _err(errors, f"schema.$defs.{name}", "must be a closed object")
@@ -265,12 +222,7 @@ def _check_asset(asset: Any, path: str, errors: list[str]) -> str:
     obj = _require_object(asset, path, errors)
     if obj is None:
         return name
-    extra = _unknown_keys(obj, ASSET_KEYS)
-    if extra:
-        _err(errors, path, f"unknown fields {extra}")
-    missing = sorted(ASSET_KEYS - set(obj))
-    if missing:
-        _err(errors, path, f"missing fields {missing}")
+    _check_keys(obj, ASSET_KEYS, ASSET_KEYS, path, errors)
     if "id" in obj and (not _is_int(obj["id"]) or obj["id"] < 1):
         _err(errors, f"{path}.id", "must be an integer >= 1")
     raw_name = obj.get("name")
@@ -294,12 +246,7 @@ def _check_zip_nro(value: Any, path: str, errors: list[str]) -> str:
     obj = _require_object(value, path, errors)
     if obj is None:
         return member
-    extra = _unknown_keys(obj, ZIP_KEYS)
-    if extra:
-        _err(errors, path, f"unknown fields {extra}")
-    missing = sorted(ZIP_KEYS - set(obj))
-    if missing:
-        _err(errors, path, f"missing fields {missing}")
+    _check_keys(obj, ZIP_KEYS, ZIP_KEYS, path, errors)
     raw_member = obj.get("member_path")
     if not isinstance(raw_member, str) or not _archive_nro_member(raw_member):
         _err(errors, f"{path}.member_path", "must be a normalized archive-relative .nro path")
@@ -321,12 +268,30 @@ def _check_aliases(value: Any, path: str, errors: list[str]) -> None:
         obj = _require_object(alias, where, errors)
         if obj is None:
             continue
-        extra = _unknown_keys(obj, ALIAS_KEYS)
-        if extra:
-            _err(errors, where, f"unknown fields {extra}")
+        _check_keys(obj, ALIAS_KEYS, frozenset(), where, errors)
         for key in ("normalized_title", "normalized_author"):
             if key not in obj or not isinstance(obj[key], str):
                 _err(errors, f"{where}.{key}", "must be a string")
+
+
+def _check_package_id(value: Any, path: str, errors: list[str]) -> str | None:
+    if not isinstance(value, str) or PACKAGE_ID.fullmatch(value) is None:
+        _err(errors, f"{path}.package_id", "must match ^[a-z0-9][a-z0-9._-]{0,63}$")
+        return None
+    return value
+
+
+def _check_repo_identity(obj: dict[str, Any], path: str, errors: list[str]) -> str:
+    slug = obj.get("repo_slug")
+    if not is_repo_slug(slug):
+        _err(errors, f"{path}.repo_slug", "must be owner/repo")
+        slug = ""
+    url = obj.get("canonical_repo_url")
+    if not isinstance(url, str) or REPO_URL.fullmatch(url) is None:
+        _err(errors, f"{path}.canonical_repo_url", "must be https://github.com/owner/repo")
+    elif slug and not repo_url_matches_slug(slug, url):
+        _err(errors, f"{path}.canonical_repo_url", "must match repo_slug case-insensitively")
+    return slug if isinstance(slug, str) else ""
 
 
 def _check_package(package: Any, index: int, errors: list[str]) -> str | None:
@@ -334,29 +299,13 @@ def _check_package(package: Any, index: int, errors: list[str]) -> str | None:
     obj = _require_object(package, path, errors)
     if obj is None:
         return None
-    extra = _unknown_keys(obj, PACKAGE_KEYS)
-    if extra:
-        _err(errors, path, f"unknown fields {extra}")
-    missing = sorted(PACKAGE_REQUIRED - set(obj))
-    if missing:
-        _err(errors, path, f"missing fields {missing}")
+    _check_keys(obj, PACKAGE_KEYS, PACKAGE_REQUIRED, path, errors)
 
-    package_id = obj.get("package_id")
-    if not isinstance(package_id, str) or PACKAGE_ID.fullmatch(package_id) is None:
-        _err(errors, f"{path}.package_id", "must match ^[a-z0-9][a-z0-9._-]{0,63}$")
-        package_id = None
+    package_id = _check_package_id(obj.get("package_id"), path, errors)
 
     if "github_repo_id" in obj and (not _is_int(obj["github_repo_id"]) or obj["github_repo_id"] < 1):
         _err(errors, f"{path}.github_repo_id", "must be an integer >= 1")
-    repo_slug = obj.get("repo_slug")
-    if not isinstance(repo_slug, str) or REPO_SLUG.fullmatch(repo_slug) is None:
-        _err(errors, f"{path}.repo_slug", "must be owner/repo")
-        repo_slug = ""
-    url = obj.get("canonical_repo_url")
-    if not isinstance(url, str) or REPO_URL.fullmatch(url) is None:
-        _err(errors, f"{path}.canonical_repo_url", "must be https://github.com/owner/repo")
-    elif repo_slug and not _urls_match_slug(repo_slug, url):
-        _err(errors, f"{path}.canonical_repo_url", "must match repo_slug case-insensitively")
+    repo_slug = _check_repo_identity(obj, path, errors)
 
     title = obj.get("title")
     if not isinstance(title, str) or not title or len(title) > 512:
@@ -395,7 +344,8 @@ def _check_package(package: Any, index: int, errors: list[str]) -> str | None:
         _err(errors, f"{path}.abi_revision", "must be an integer >= 0")
 
     target = obj.get("default_target_rel")
-    if not isinstance(target, str) or not is_authorized_nro_target(target) or target != normalize_sd_rel_path(target):
+    normalized_target = normalized_authorized_nro_target(target) if isinstance(target, str) else None
+    if normalized_target is None or normalized_target != target:
         _err(errors, f"{path}.default_target_rel", "must be a normalized switch/*.nro or switch/<app>/*.nro path")
         target = ""
     if "identity_aliases" in obj:
@@ -425,19 +375,14 @@ def _check_package(package: Any, index: int, errors: list[str]) -> str | None:
         )
         if not ok:
             _err(errors, path, f"ineligible ({reason})")
-    return package_id if isinstance(package_id, str) else None
+    return package_id
 
 
 def _check_kaihen(value: Any, errors: list[str]) -> None:
     obj = _require_object(value, "kaihen", errors)
     if obj is None:
         return
-    extra = _unknown_keys(obj, KAIHEN_KEYS)
-    if extra:
-        _err(errors, "kaihen", f"unknown fields {extra}")
-    missing = sorted(KAIHEN_KEYS - set(obj))
-    if missing:
-        _err(errors, "kaihen", f"missing fields {missing}")
+    _check_keys(obj, KAIHEN_KEYS, KAIHEN_KEYS, "kaihen", errors)
     if obj.get("repo_slug") != "ouncebrew/kaihen":
         _err(errors, "kaihen.repo_slug", "must be ouncebrew/kaihen")
     if "github_repo_id" in obj and (not _is_int(obj["github_repo_id"]) or obj["github_repo_id"] < 1):
@@ -459,8 +404,10 @@ def _check_manual_update(obj: dict, path: str, errors: list[str]) -> list[str]:
         return []
     keys = []
     for target in targets:
-        if (not isinstance(target, str) or not all(SD_SEGMENT.fullmatch(segment) for segment in target.split("/")) or not is_authorized_nro_target(target) or
-            not check_repo_and_asset_eligibility("example/example", target_rel=target)[0]):
+        normalized = normalized_authorized_nro_target(target) if isinstance(target, str) else None
+        if (normalized is None or normalized != target
+                or not all(SD_SEGMENT.fullmatch(segment) for segment in target.split("/"))
+                or not check_repo_and_asset_eligibility("example/example", target_rel=target)[0]):
             _err(errors, f"{path}.targets", "must contain only normalized authorized NRO paths")
         else:
             keys.append(target.lower())
@@ -475,12 +422,7 @@ def validate_catalog(document: Any) -> list[str]:
     obj = _require_object(document, "catalog", errors)
     if obj is None:
         return errors
-    extra = _unknown_keys(obj, CATALOG_TOP_KEYS)
-    if extra:
-        _err(errors, "catalog", f"unknown fields {extra}")
-    missing = sorted(CATALOG_REQUIRED_KEYS - set(obj))
-    if missing:
-        _err(errors, "catalog", f"missing fields {missing}")
+    _check_keys(obj, CATALOG_TOP_KEYS, CATALOG_REQUIRED_KEYS, "catalog", errors)
     version = obj.get("schema_version")
     if version != 1:
         _err(errors, "catalog.schema_version", "must be integer 1")
@@ -495,9 +437,10 @@ def validate_catalog(document: Any) -> list[str]:
             package_id = _check_package(package, index, errors)
             if package_id is not None:
                 ids.append(package_id)
-        if len(ids) != len(set(ids)):
+        duplicate, in_order = _duplicate_and_order(ids)
+        if duplicate:
             _err(errors, "catalog.packages", "package_id values must be unique")
-        if ids != sorted(ids):
+        if not in_order:
             _err(errors, "catalog.packages", "packages must be sorted by package_id")
     if "kaihen" in obj:
         _check_kaihen(obj["kaihen"], errors)
@@ -514,10 +457,10 @@ def validate_catalog(document: Any) -> list[str]:
                 row = _require_object(row, path, errors)
                 if row is None:
                     continue
-                if set(row) != {"repo_slug", "github_repo_id", "reason", "targets"}:
+                if row.keys() != MANUAL_UPDATE_KEYS:
                     _err(errors, path, "expected repo_slug, github_repo_id, reason, and targets")
                 slug, repo_id = row.get("repo_slug"), row.get("github_repo_id")
-                if (not isinstance(slug, str) or REPO_SLUG.fullmatch(slug) is None or slug.lower() in repos or
+                if (not is_repo_slug(slug) or slug.lower() in repos or
                     not check_repo_and_asset_eligibility(slug)[0]):
                     _err(errors, f"{path}.repo_slug", "must be a unique eligible repository")
                 else:
@@ -538,9 +481,7 @@ def validate_sources(document: Any) -> list[str]:
     obj = _require_object(document, "sources", errors)
     if obj is None:
         return errors
-    extra = _unknown_keys(obj, frozenset({"schema_version", "sources"}))
-    if extra:
-        _err(errors, "sources", f"unknown fields {extra}")
+    _check_keys(obj, SOURCES_TOP_KEYS, frozenset(), "sources", errors)
     if obj.get("schema_version") != 1:
         _err(errors, "sources.schema_version", "must be integer 1")
     entries = obj.get("sources")
@@ -554,32 +495,15 @@ def validate_sources(document: Any) -> list[str]:
         item = _require_object(entry, path, errors)
         if item is None:
             continue
-        extra = _unknown_keys(item, SOURCE_KEYS)
-        if extra:
-            _err(errors, path, f"unknown fields {extra}")
-        required = SOURCE_KEYS - {"notes"}
-        missing = sorted(required - set(item))
-        if missing:
-            _err(errors, path, f"missing fields {missing}")
-        package_id = item.get("package_id")
-        if not isinstance(package_id, str) or PACKAGE_ID.fullmatch(package_id) is None:
-            _err(errors, f"{path}.package_id", "must match ^[a-z0-9][a-z0-9._-]{0,63}$")
-            package_id = None
-        else:
+        _check_keys(item, SOURCE_KEYS, SOURCE_REQUIRED, path, errors)
+        package_id = _check_package_id(item.get("package_id"), path, errors)
+        if package_id is not None:
             ids.append(package_id)
         repo_id = item.get("github_repo_id")
         if not _is_int(repo_id) or repo_id < 1:
             _err(errors, f"{path}.github_repo_id", "must be an integer >= 1")
             repo_id = None
-        slug = item.get("repo_slug")
-        if not isinstance(slug, str) or REPO_SLUG.fullmatch(slug) is None:
-            _err(errors, f"{path}.repo_slug", "must be owner/repo")
-            slug = ""
-        url = item.get("canonical_repo_url")
-        if not isinstance(url, str) or REPO_URL.fullmatch(url) is None:
-            _err(errors, f"{path}.canonical_repo_url", "must be https://github.com/owner/repo")
-        elif slug and not _urls_match_slug(slug, url):
-            _err(errors, f"{path}.canonical_repo_url", "must match repo_slug case-insensitively")
+        slug = _check_repo_identity(item, path, errors)
         _check_rfc3339(item.get("added_at"), f"{path}.added_at", errors)
         if "notes" in item and not isinstance(item["notes"], str):
             _err(errors, f"{path}.notes", "must be a string")
@@ -589,9 +513,10 @@ def validate_sources(document: Any) -> list[str]:
                 _err(errors, path, f"ineligible ({reason})")
         if package_id is not None and repo_id is not None:
             pairs.append((repo_id, package_id))
-    if len(ids) != len(set(ids)):
+    duplicate, in_order = _duplicate_and_order(ids)
+    if duplicate:
         _err(errors, "sources", "package_id values must be unique")
-    if ids != sorted(ids):
+    if not in_order:
         _err(errors, "sources", "sources must be sorted by package_id")
     if len(pairs) != len(set(pairs)):
         _err(errors, "sources", "(github_repo_id, package_id) pairs must be unique")
@@ -599,17 +524,17 @@ def validate_sources(document: Any) -> list[str]:
 
 
 def _override_package(obj: dict[str, Any], path: str, errors: list[str]) -> None:
-    extra = _unknown_keys(obj, OVERRIDE_KEYS)
-    forbidden = sorted(set(obj) & FORBIDDEN_OVERRIDE_KEYS)
+    keys = obj.keys()
+    forbidden = [] if keys.isdisjoint(FORBIDDEN_OVERRIDE_KEYS) else sorted(keys & FORBIDDEN_OVERRIDE_KEYS)
     if forbidden:
         _err(errors, path, f"must not duplicate upstream fields {forbidden}")
-    unknown = [key for key in extra if key not in FORBIDDEN_OVERRIDE_KEYS]
+    unknown = [] if keys <= OVERRIDE_KEYS else sorted(keys - OVERRIDE_KEYS - FORBIDDEN_OVERRIDE_KEYS)
     if unknown:
         _err(errors, path, f"unknown fields {unknown}")
     if "manual_update" in obj:
         rule = _require_object(obj["manual_update"], f"{path}.manual_update", errors)
         if rule is not None:
-            if set(rule) != {"reason", "targets"}:
+            if rule.keys() != MANUAL_UPDATE_RULE_KEYS:
                 _err(errors, f"{path}.manual_update", "expected reason and targets")
             _check_manual_update(rule, f"{path}.manual_update", errors)
     if "asset_glob" in obj and (not isinstance(obj["asset_glob"], str) or not obj["asset_glob"]):
@@ -629,11 +554,8 @@ def _override_package(obj: dict[str, Any], path: str, errors: list[str]) -> None
     target = ""
     if "default_target_rel" in obj:
         raw_target = obj["default_target_rel"]
-        if (
-            not isinstance(raw_target, str)
-            or not is_authorized_nro_target(raw_target)
-            or normalize_sd_rel_path(raw_target) != raw_target
-        ):
+        normalized = normalized_authorized_nro_target(raw_target) if isinstance(raw_target, str) else None
+        if normalized is None or normalized != raw_target:
             _err(errors, f"{path}.default_target_rel", "must be an authorized normalized switch NRO path")
         else:
             target = raw_target
@@ -645,37 +567,23 @@ def _override_package(obj: dict[str, Any], path: str, errors: list[str]) -> None
         reason = obj.get("exclusion_reason")
         if not isinstance(reason, str) or not reason:
             _err(errors, f"{path}.exclusion_reason", "required non-empty string when excluded is true")
-    elif "exclusion_reason" in obj and (
-        not isinstance(obj["exclusion_reason"], str) or not obj["exclusion_reason"]
-    ):
+    elif "exclusion_reason" in obj and (not isinstance(obj["exclusion_reason"], str) or not obj["exclusion_reason"]):
         _err(errors, f"{path}.exclusion_reason", "must be a non-empty string")
     if "managed_resource_layout" in obj and not isinstance(obj["managed_resource_layout"], dict):
         _err(errors, f"{path}.managed_resource_layout", "must be an object")
     if member or target:
-        ok, reason = check_repo_and_asset_eligibility(
-            "example/example",
-            target_rel=target,
-            member_path=member,
-        )
+        ok, reason = check_repo_and_asset_eligibility("example/example", target_rel=target, member_path=member)
         if not ok:
             _err(errors, path, f"ineligible ({reason})")
 
 
 def validate_overrides(document: Any, known_package_ids: set[str] | None = None) -> list[str]:
-    """Validate overrides.json.
-
-    Package-id keys are checked against `known_package_ids` when that set is
-    provided (a populated source registry). The committed empty registry skips
-    the cross-reference. `excluded_repos` keys are lowercase owner/repo and do
-    not need a package id.
-    """
+    """Validate overrides.json, including source package cross-references when provided."""
     errors: list[str] = []
     obj = _require_object(document, "overrides", errors)
     if obj is None:
         return errors
-    extra = _unknown_keys(obj, frozenset({"schema_version", "overrides", "excluded_repos"}))
-    if extra:
-        _err(errors, "overrides", f"unknown fields {extra}")
+    _check_keys(obj, OVERRIDES_TOP_KEYS, frozenset(), "overrides", errors)
     if obj.get("schema_version") != 1:
         _err(errors, "overrides.schema_version", "must be integer 1")
 
@@ -685,9 +593,7 @@ def validate_overrides(document: Any, known_package_ids: set[str] | None = None)
     else:
         for key in overrides:
             path = f"overrides.{key}"
-            if PACKAGE_ID.fullmatch(key) is None and (
-                REPO_SLUG.fullmatch(key) is None or key != key.lower()
-            ):
+            if PACKAGE_ID.fullmatch(key) is None and (not is_repo_slug(key) or key != key.lower()):
                 _err(errors, path, "key must be a package_id or a lowercase repo_slug")
             elif known_package_ids is not None and PACKAGE_ID.fullmatch(key) and key not in known_package_ids:
                 _err(errors, path, "package_id is not in sources.json")
@@ -702,14 +608,12 @@ def validate_overrides(document: Any, known_package_ids: set[str] | None = None)
     if isinstance(excluded, dict):
         for key, value in excluded.items():
             path = f"excluded_repos.{key}"
-            if not isinstance(key, str) or REPO_SLUG.fullmatch(key) is None or key != key.lower():
+            if not is_repo_slug(key) or key != key.lower():
                 _err(errors, path, "key must be a lowercase owner/repo")
             item = _require_object(value, path, errors)
             if item is None:
                 continue
-            extra = _unknown_keys(item, frozenset({"reason"}))
-            if extra:
-                _err(errors, path, f"unknown fields {extra}")
+            _check_keys(item, EXCLUDED_REPO_KEYS, frozenset(), path, errors)
             reason = item.get("reason")
             if not isinstance(reason, str) or not reason:
                 _err(errors, f"{path}.reason", "must be a non-empty string")
@@ -729,11 +633,8 @@ def _source_package_ids(document: Any) -> set[str] | None:
     return ids
 
 
-def check_repo_files(
-    schema_path: Path = SCHEMA_PATH,
-    sources_path: Path = SOURCES_PATH,
-    overrides_path: Path = OVERRIDES_PATH,
-) -> list[str]:
+def check_repo_files(schema_path: Path = SCHEMA_PATH, sources_path: Path = SOURCES_PATH,
+                     overrides_path: Path = OVERRIDES_PATH) -> list[str]:
     errors: list[str] = []
     schema = _load_json(schema_path)
     errors.extend(f"schema: {item}" if not item.startswith("schema") else item for item in validate_schema_document(schema))
@@ -751,11 +652,8 @@ def validate_catalog_file(path: Path) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Validate KaiUpdater catalog documents")
-    parser.add_argument(
-        "--check-repo-files",
-        action="store_true",
-        help="validate catalog/schema/v1.schema.json, catalog/sources.json, and catalog/overrides.json",
-    )
+    parser.add_argument("--check-repo-files", action="store_true",
+                        help="validate catalog/schema/v1.schema.json, catalog/sources.json, and catalog/overrides.json")
     parser.add_argument("--catalog", type=Path, help="validate a v1/catalog.json file")
     args = parser.parse_args(argv)
     if not args.check_repo_files and args.catalog is None:

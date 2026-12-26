@@ -119,6 +119,8 @@ class EligibilityTests(unittest.TestCase):
         self.assertIsNone(normalize_sd_rel_path("ftp://switch/App.nro"))
         self.assertIsNone(normalize_sd_rel_path("switch\\App.nro"))
         self.assertIsNone(normalize_sd_rel_path("switch/\x01App.nro"))
+        self.assertIsNone(normalize_sd_rel_path("switch/a|b.nro"))
+        self.assertEqual(normalize_sd_rel_path("\u2003switch/App.nro"), "\u2003switch/App.nro")
 
     def test_protected_and_authorized_targets(self) -> None:
         self.assertTrue(is_protected_sd_path("sdmc:/kaihen/bin/hen/main"))
@@ -129,6 +131,10 @@ class EligibilityTests(unittest.TestCase):
         self.assertTrue(is_protected_sd_path("switch/KaiUpdater/KaiUpdater.nro"))
         self.assertTrue(is_protected_sd_path("switch/kaiupdater/kaiupdater.nro"))
         self.assertTrue(is_protected_sd_path("switch/KaiUpdater/KaiUpdater.nro", "switch/custom/updater.nro"))
+        self.assertTrue(is_protected_sd_path("switch/kaihen/payload.nro"))
+        self.assertTrue(is_protected_sd_path("switch/tmp/payload.nro"))
+        self.assertTrue(is_protected_sd_path("switch/a|b.nro"))
+        self.assertFalse(is_protected_sd_path("switch/\u212aaiupdater/kaiupdater.nro"))
         self.assertFalse(is_protected_sd_path("switch/Example/Example.nro"))
         self.assertTrue(is_authorized_nro_target("switch/App.nro"))
         self.assertTrue(is_authorized_nro_target("sdmc:/switch/App/App.nro"))
@@ -305,6 +311,12 @@ class RegistryTests(unittest.TestCase):
         )
         self.assertFalse(ok)
         self.assertIn("payload.bin", reason)
+        ok, reason = check_repo_and_asset_eligibility(
+            "ExampleOwner/ExampleApp",
+            target_rel="switch/tmp/payload.nro",
+        )
+        self.assertFalse(ok)
+        self.assertEqual(reason, "target_rel is protected: switch/tmp/payload.nro")
         ok, _reason = check_repo_and_asset_eligibility(
             "ExampleOwner/ExampleApp",
             asset_name="Example.nro",
