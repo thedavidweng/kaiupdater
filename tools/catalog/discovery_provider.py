@@ -12,7 +12,8 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Protocol
-from urllib.parse import urlsplit
+from tools.catalog.eligibility import parse_https_url
+from tools.catalog.github_api import copy_bounded_and_hash
 
 GITHUB_API = "https://api.github.com"
 MAX_DOWNLOAD_BYTES = 64 * 1024 * 1024
@@ -229,8 +230,7 @@ class GitHubHttpProvider:
         return cached
 
     def _download_uncached(self, url: str, dest: Path, limit: int) -> None:
-        split = urlsplit(url)
-        if split.scheme.lower() != "https":
+        if parse_https_url(url, case_insensitive_scheme=True) is None:
             raise DiscoveryError(f"refusing non-HTTPS asset URL: {url}")
         request = urllib.request.Request(url, headers=self._headers(accept="application/octet-stream"))
         try:
@@ -334,16 +334,9 @@ def _metadata_from_payload(payload: Any) -> RepoMetadata | None:
 
 def _write_bounded(response: Any, dest: Path, limit: int, url: str) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    remaining = limit
     with dest.open("wb") as handle:
-        while remaining > 0:
-            chunk = response.read(min(64 * 1024, remaining))
-            if not chunk:
-                break
-            handle.write(chunk)
-            remaining -= len(chunk)
-        extra = response.read(1)
-    if extra:
+        _size, _digest, within_cap = copy_bounded_and_hash(response, handle, limit)
+    if not within_cap:
         raise DiscoveryError(f"asset exceeded {limit} bytes: {url}")
 
 

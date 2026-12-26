@@ -14,6 +14,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
+from tools.catalog.eligibility import parse_https_url, url_host_allowed
+
 API = "https://api.github.com"
 API_HOSTS = frozenset({"api.github.com"})
 ASSET_HOSTS = frozenset({
@@ -100,12 +102,29 @@ def decode_asset_id(node_id: str, repo_id: int) -> int:
 
 def require_https_host(url: str, hosts: frozenset[str]) -> None:
     try:
-        parts = urlsplit(url)
+        urlsplit(url)
     except ValueError as exc:
         raise GitHubError("invalid HTTPS URL") from exc
-    if (parts.scheme != "https" or parts.netloc.lower() not in hosts
-            or any(ord(char) <= 32 or ord(char) == 127 for char in url)):
+    parts = parse_https_url(url, reject_control_chars=True)
+    if parts is None or not url_host_allowed(parts, hosts, use_netloc=True):
         raise GitHubError("URL is outside the allowed HTTPS hosts")
+
+
+def copy_bounded_and_hash(stream, output, max_bytes: int, chunk_size: int = CHUNK_SIZE) -> tuple[int, str, bool]:
+    """Copy at most `max_bytes`, returning size, SHA-256, and whether the cap held. Output may be None."""
+    digest = hashlib.sha256()
+    size = 0
+    buffer = bytearray(chunk_size)
+    view = memoryview(buffer)
+    while count := stream.readinto(buffer):
+        size += count
+        if size > max_bytes:
+            return size, digest.hexdigest(), False
+        chunk = view[:count]
+        digest.update(chunk)
+        if output is not None:
+            output.write(chunk)
+    return size, digest.hexdigest(), True
 
 
 class AllowedRedirects(HTTPRedirectHandler):
@@ -322,20 +341,15 @@ class GitHubClient:
                 self.manifest_downloads += 1
             else:
                 self.binary_downloads += 1
-        digest = hashlib.sha256()
-        size = 0
         try:
             with self._thread_asset_opener().open(request, timeout=TIMEOUT) as response:
                 length = response.headers.get("Content-Length")
                 if length is not None and int(length) > max_bytes:
                     raise GitHubError("artifact exceeds byte cap")
                 with destination.open("wb") as output:
-                    while chunk := response.read(CHUNK_SIZE):
-                        size += len(chunk)
-                        if size > max_bytes:
-                            raise GitHubError("artifact exceeds byte cap")
-                        digest.update(chunk)
-                        output.write(chunk)
+                    size, digest, within_cap = copy_bounded_and_hash(response, output, max_bytes)
+                if not within_cap:
+                    raise GitHubError("artifact exceeds byte cap")
                 if length is not None and size != int(length):
                     raise GitHubError("incomplete artifact download", transient=True)
         except HTTPError as exc:
@@ -343,4 +357,4 @@ class GitHubClient:
         except (URLError, HTTPException, OSError, ValueError) as exc:
             raise GitHubError(f"artifact download failed ({type(exc).__name__})",
                               transient=True) from exc
-        return size, digest.hexdigest()
+        return size, digest

@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass
-from urllib.parse import unquote, urlsplit
 
+from tools.catalog.eligibility import (
+    canonical_repo_url as github_canonical_repo_url,
+    github_repo_parts_from_url,
+    split_repo_slug,
+)
 from tools.catalog.schema_validator import PACKAGE_ID
 
 _SLUG_CHARS = re.compile(r"[^a-z0-9._-]+")
-_GITHUB_HOSTS = frozenset({"github.com", "www.github.com"})
 
 _HEADER_ALIASES = {
     "name": "name",
@@ -37,7 +40,7 @@ class GithubRef:
 
     @property
     def canonical_repo_url(self) -> str:
-        return f"https://github.com/{self.owner}/{self.repo}"
+        return github_canonical_repo_url(self.repo_slug)
 
 
 @dataclass(frozen=True)
@@ -54,33 +57,8 @@ class FeedEntry:
 
 def normalize_github_url(raw_url: str) -> GithubRef | None:
     """Reduce a GitHub repository URL to (owner, repo), or None when it is not one."""
-    if not isinstance(raw_url, str):
-        return None
-    text = raw_url.strip()
-    if not text:
-        return None
-    split = urlsplit(text)
-    if split.scheme.lower() != "https" or split.username or split.password:
-        return None
-    host = split.hostname or ""
-    if host.lower() not in _GITHUB_HOSTS:
-        return None
-    parts = [unquote(part) for part in split.path.split("/") if part]
-    if len(parts) < 2:
-        return None
-    owner, repo = parts[0], parts[1]
-    if repo.endswith(".git"):
-        repo = repo[: -len(".git")]
-    ref = GithubRef(owner, repo)
-    if not _slug_ok(ref.repo_slug):
-        return None
-    return ref
-
-
-def _slug_ok(slug: str) -> bool:
-    from tools.catalog.schema_validator import REPO_SLUG
-
-    return REPO_SLUG.fullmatch(slug) is not None
+    parts = github_repo_parts_from_url(raw_url)
+    return GithubRef(*parts) if parts is not None else None
 
 
 def parse_feed_markdown(markdown: str) -> list[FeedEntry]:
@@ -171,10 +149,5 @@ def package_id_for(name: str, repo: str, taken: set[str]) -> str:
 
 
 def _ref_from_full_name(full_name: str) -> GithubRef | None:
-    owner, sep, repo = full_name.partition("/")
-    if not sep:
-        return None
-    ref = GithubRef(owner, repo)
-    if not _slug_ok(ref.repo_slug):
-        return None
-    return ref
+    parts = split_repo_slug(full_name)
+    return GithubRef(*parts) if parts is not None else None
