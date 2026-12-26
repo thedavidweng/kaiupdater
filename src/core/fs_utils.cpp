@@ -44,7 +44,7 @@ bool probe_exists(const std::filesystem::path& path, bool& out_exists, std::stri
     return true;
 }
 
-std::int64_t stat_mtime_ticks([[maybe_unused]] const std::filesystem::path& path, const struct stat& st) {
+std::int64_t stat_mtime_ticks([[maybe_unused]] const std::filesystem::path& path, [[maybe_unused]] const struct stat& st) {
 #if defined(__APPLE__)
     return st.st_mtimespec.tv_sec * 1000000000ll + st.st_mtimespec.tv_nsec;
 #elif defined(__linux__)
