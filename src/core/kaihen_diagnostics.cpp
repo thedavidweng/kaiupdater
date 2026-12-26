@@ -1,16 +1,15 @@
 #include "kaiupdater/kaihen_diagnostics.hpp"
 
 #include <algorithm>
-#include <memory>
 #include <optional>
 #include <set>
 #include <string_view>
 #include <utility>
 
 #include "kaiupdater/fs_utils.hpp"
+#include "kaiupdater/json_helpers.hpp"
 #include "kaiupdater/repo_config.hpp"
 #include "kaiupdater/sha256.hpp"
-#include "yyjson.h"
 
 namespace kaiupdater {
 namespace {
@@ -19,30 +18,8 @@ constexpr std::size_t kMaxSystemJsonBytes = 256u * 1024u;
 constexpr std::size_t kMaxSystemJsonComponents = 32;
 constexpr std::size_t kMaxSystemJsonFiles = 128;
 
-char ascii_lower(char ch) {
-    return ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + ('a' - 'A')) : ch;
-}
-
-std::string lower_ascii(std::string_view text) {
-    std::string lower(text);
-    std::ranges::transform(lower, lower.begin(), ascii_lower);
-    return lower;
-}
-
-bool valid_hex64(std::string_view hex) {
-    return hex.size() == 64 && std::ranges::all_of(hex, [](char ch) {
-        return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
-    });
-}
-
 bool hex_equal(std::string_view actual, std::string_view expected) {
-    return actual.size() == expected.size() && lower_ascii(actual) == lower_ascii(expected);
-}
-
-bool regular_non_symlink_file(const std::filesystem::path& path) {
-    std::error_code ec;
-    const auto status = std::filesystem::symlink_status(path, ec);
-    return !ec && !std::filesystem::is_symlink(status) && std::filesystem::is_regular_file(status);
+    return is_lower_hex_64(actual) && is_lower_hex_64(expected) && ascii_iequals(actual, expected);
 }
 
 bool directory_exists(const std::filesystem::path& path) {
@@ -52,7 +29,7 @@ bool directory_exists(const std::filesystem::path& path) {
 }
 
 bool mentions_bootstrap(std::string_view rel) {
-    return lower_ascii(rel).find("bootstrap.bin") != std::string::npos;
+    return to_lower_ascii(rel).find("bootstrap.bin") != std::string::npos;
 }
 
 bool has_control_char(std::string_view text) {
@@ -104,40 +81,31 @@ bool read_required_string(yyjson_val* obj, const char* key, std::size_t max_len,
 
 void inspect_system_json(KaihenSdDiagnostics& out, const std::filesystem::path& root) {
     const auto path = root / "kaihen" / "system.json";
-    std::error_code ec;
-    const auto status = std::filesystem::symlink_status(path, ec);
-    if (ec == std::errc::no_such_file_or_directory || (!ec && !std::filesystem::exists(status))) {
-        out.system_json_status = SystemJsonStatus::Missing;
+    FileMetadata meta;
+    std::string error;
+    if (!probe_file_metadata(path, meta, error)) {
+        out.system_json_status = SystemJsonStatus::Malformed;
+        out.system_json_error = error.empty() ? "unable to probe system.json" : error;
         return;
     }
-    if (ec || !has_safe_sdmc_path(path, root) || std::filesystem::is_symlink(status) ||
-        !std::filesystem::is_regular_file(status)) {
+    if (!meta.exists) { out.system_json_status = SystemJsonStatus::Missing; return; }
+    if (!has_safe_sdmc_path(path, root) || meta.is_symlink || !meta.is_regular) {
         out.system_json_status = SystemJsonStatus::Malformed;
         out.system_json_error = "system.json is not a safe regular file";
         return;
     }
 
     std::string bytes;
-    std::string error;
-    if (!read_file_bounded(path, kMaxSystemJsonBytes, bytes, error)) {
+    if (!read_file_bounded(path, kMaxSystemJsonBytes, bytes, error, &meta)) {
         out.system_json_status = SystemJsonStatus::Malformed;
         out.system_json_error = error.empty() ? "unable to read system.json" : error;
         return;
     }
 
-    const std::unique_ptr<yyjson_doc, decltype(&yyjson_doc_free)> doc(
-        yyjson_read(bytes.data(), bytes.size(), 0), yyjson_doc_free);
-    if (!doc) {
-        out.system_json_status = SystemJsonStatus::Malformed;
-        out.system_json_error = "system.json is not valid JSON";
-        return;
-    }
-    auto* root_val = yyjson_doc_get_root(doc.get());
-    if (!yyjson_is_obj(root_val)) {
-        out.system_json_status = SystemJsonStatus::Malformed;
-        out.system_json_error = "system.json root must be an object";
-        return;
-    }
+    const YyjsonDoc doc = read_json_document(bytes, error, "system.json");
+    if (!doc) { out.system_json_status = SystemJsonStatus::Malformed; out.system_json_error = "system.json is not valid JSON"; return; }
+    auto* root_val = doc.root();
+    if (!yyjson_is_obj(root_val)) { out.system_json_status = SystemJsonStatus::Malformed; out.system_json_error = "system.json root must be an object"; return; }
 
     auto* version_val = yyjson_obj_get(root_val, "version");
     auto* components_val = yyjson_obj_get(root_val, "components");
@@ -215,13 +183,14 @@ void inspect_system_json(KaihenSdDiagnostics& out, const std::filesystem::path& 
             std::string normalized_rel;
             if (!read_required_string(file_item, "path", 255, raw_path) ||
                 !safe_kaihen_lib_rel(raw_path, normalized_rel) ||
-                !seen_paths.insert(lower_ascii(normalized_rel)).second) {
+                !seen_paths.insert(to_lower_ascii(normalized_rel)).second) {
                 out.system_json_status = SystemJsonStatus::Malformed;
                 out.system_json_error = "invalid, duplicate, or unsafe library path in system.json";
                 return;
             }
             std::string expected_sha;
-            if (!read_required_string(file_item, "sha256", 64, expected_sha) || !valid_hex64(expected_sha)) {
+            if (!read_required_string(file_item, "sha256", 64, expected_sha) ||
+                !is_lower_hex_64(to_lower_ascii(expected_sha))) {
                 out.system_json_status = SystemJsonStatus::Malformed;
                 out.system_json_error = "file entry in system.json requires a 64-char SHA-256 hex digest";
                 return;
@@ -236,31 +205,25 @@ void inspect_system_json(KaihenSdDiagnostics& out, const std::filesystem::path& 
                 expected_size = yyjson_get_uint(size_val);
             }
             out.declared_shared_libraries.push_back(normalized_rel);
-            declared_files.push_back(DeclaredFile{std::move(normalized_rel), lower_ascii(expected_sha), expected_size});
+            declared_files.push_back(DeclaredFile{std::move(normalized_rel), to_lower_ascii(expected_sha), expected_size});
         }
     }
 
     for (const auto& entry : declared_files) {
         const auto full_path = resolve_sdmc_path(entry.rel, root);
-        if (!has_safe_sdmc_path(full_path, root) || !regular_non_symlink_file(full_path)) {
+        FileMetadata meta;
+        std::string stat_error;
+        if (!has_safe_sdmc_path(full_path, root) ||
+            !probe_file_metadata(full_path, meta, stat_error) || !meta.exists || meta.is_symlink ||
+            !meta.is_regular || meta.size == 0) {
             out.missing_shared_libraries.push_back(entry.rel);
             continue;
         }
-        std::error_code file_ec;
-        const auto actual_size = std::filesystem::file_size(full_path, file_ec);
-        if (file_ec || actual_size == 0) {
-            out.missing_shared_libraries.push_back(entry.rel);
-            continue;
-        }
-        if (entry.size && actual_size != *entry.size) {
-            out.mismatched_shared_libraries.push_back(entry.rel);
-            continue;
-        }
+        const auto actual_size = meta.size;
+        if (entry.size && actual_size != *entry.size) { out.mismatched_shared_libraries.push_back(entry.rel); continue; }
         std::string actual_sha;
         std::string sha_err;
-        if (!sha256_file(full_path, actual_sha, sha_err) || !hex_equal(actual_sha, entry.sha256)) {
-            out.mismatched_shared_libraries.push_back(entry.rel);
-        }
+        if (!sha256_file(full_path, actual_sha, sha_err) || !hex_equal(actual_sha, entry.sha256)) { out.mismatched_shared_libraries.push_back(entry.rel); }
     }
 
     if (!out.missing_shared_libraries.empty() || !out.mismatched_shared_libraries.empty()) {
@@ -324,9 +287,7 @@ std::string KaihenDiagnosticsReport::format_system_json_summary() const {
     }
     std::string text = "sdmc:/kaihen/system.json: ";
     text += system_json_label(sd.system_json_status);
-    if (!sd.system_json_version.empty()) {
-        text += " (manifest version " + sd.system_json_version + ")";
-    }
+    if (!sd.system_json_version.empty()) { text += " (manifest version " + sd.system_json_version + ")"; }
     text += ".";
     if (!sd.declared_components.empty()) {
         text += "\nComponents: ";
@@ -335,15 +296,9 @@ std::string KaihenDiagnosticsReport::format_system_json_summary() const {
             text += sd.declared_components[i].name + " " + sd.declared_components[i].version;
         }
     }
-    if (!sd.declared_shared_libraries.empty()) {
-        text += "\nDeclared files: " + join_delim(sd.declared_shared_libraries, ", ");
-    }
-    if (!sd.missing_shared_libraries.empty()) {
-        text += "\nMissing files: " + join_delim(sd.missing_shared_libraries, ", ");
-    }
-    if (!sd.mismatched_shared_libraries.empty()) {
-        text += "\nChecksum/size mismatch: " + join_delim(sd.mismatched_shared_libraries, ", ");
-    }
+    if (!sd.declared_shared_libraries.empty()) { text += "\nDeclared files: " + join_delim(sd.declared_shared_libraries, ", "); }
+    if (!sd.missing_shared_libraries.empty()) { text += "\nMissing files: " + join_delim(sd.missing_shared_libraries, ", "); }
+    if (!sd.mismatched_shared_libraries.empty()) { text += "\nChecksum/size mismatch: " + join_delim(sd.mismatched_shared_libraries, ", "); }
     if (!sd.system_json_error.empty() &&
         (sd.system_json_status == SystemJsonStatus::Malformed ||
          sd.system_json_status == SystemJsonStatus::Unverified)) {

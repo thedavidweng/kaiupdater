@@ -18,34 +18,7 @@ void apply_version(ManagedAppStatus& out, const VersionBuildEvaluation& version)
     out.status_detail = catalog_app_status_label(version.status);
 }
 
-bool is_zip_asset(std::string_view name) {
-    const auto ext = name.substr(name.size() < 4 ? 0 : name.size() - 4);
-    return ext.size() == 4 && ext[0] == '.' && (ext[1] == 'z' || ext[1] == 'Z') &&
-           (ext[2] == 'i' || ext[2] == 'I') && (ext[3] == 'p' || ext[3] == 'P');
-}
-
 } // namespace
-
-AssetMatchResult match_custom_release_assets(const RepositoryEntry& entry, std::span<const ReleaseAsset> assets,
-                                             std::string_view self_nro_rel_path) {
-    auto query = entry;
-    if (query.asset.empty()) query.asset = "*";
-    std::vector<ReleaseAsset> eligible;
-    for (const auto& asset : assets) {
-        if (asset.name == query.sha256_asset || (query.sha256_asset.empty() && asset.name == "SHA256SUMS")) {
-            if (query.sha256_asset.empty()) query.sha256_asset = asset.name;
-            eligible.push_back(asset);
-            continue;
-        }
-        if (asset.name.find_first_of("/\\:*?") != std::string::npos) continue;
-        auto target = "switch/" + asset.name;
-        if (is_zip_asset(asset.name)) target.replace(target.size() - 4, 4, ".nro");
-        if (is_authorized_v1_nro_target(target, self_nro_rel_path) && is_eligible_component(target)) {
-            eligible.push_back(asset);
-        }
-    }
-    return match_release_assets(query, eligible);
-}
 
 ManagedAppStatus resolve_app_status(const LocalInventoryItem& local, const ReleaseFetchResult& fetch,
                                     std::string_view self_nro_rel_path) {
@@ -93,7 +66,7 @@ ManagedAppStatus resolve_app_status(const LocalInventoryItem& local, const Relea
     }
     const auto& asset = *match.asset;
     out.selected_asset = match.asset;
-    const bool zip = is_zip_asset(asset.name);
+    const bool zip = is_zip_asset_name(asset.name);
     out.local.entry.type = zip ? PackageType::Zip : PackageType::Nro;
     const std::string_view upstream_nro_sha256 = zip ? std::string_view{} : asset.sha256_digest;
     out.selected_asset->content_type.clear();
@@ -121,9 +94,7 @@ ManagedAppStatus resolve_app_status(const LocalInventoryItem& local, const Relea
         out.status_detail += ". Best-effort comparison using GitHub tag " + fetch.release->tag_name + ".";
     }
     if (!out.has_cryptographic_verification) out.status_detail += " | " + std::string(kLocalHashOnlyLabel);
-    if (fetch.freshness == ReleaseFreshness::StaleCache || fetch.freshness == ReleaseFreshness::StaleOnRateLimit) {
-        out.status_detail += " Release metadata is cached.";
-    }
+    if (fetch.freshness == ReleaseFreshness::StaleCache || fetch.freshness == ReleaseFreshness::StaleOnRateLimit) { out.status_detail += " Release metadata is cached."; }
     return out;
 }
 
@@ -149,9 +120,7 @@ ManagedAppStatus resolve_catalog_status(const LocalInventoryItem& local, const C
     release.prerelease = pkg.channel == CatalogChannel::Prerelease;
     out.selected_asset = ReleaseAsset{pkg.asset.id, pkg.asset.name, pkg.asset.download_url, pkg.asset.size,
                                       pkg.asset.sha256, {}};
-    if (pkg.zip_nro) {
-        out.selected_asset->content_type = single_nro_zip_content_type(pkg.zip_nro->member_path, pkg.zip_nro->sha256);
-    }
+    if (pkg.zip_nro) { out.selected_asset->content_type = single_nro_zip_content_type(pkg.zip_nro->member_path, pkg.zip_nro->sha256); }
 
     if (local.installed) {
         apply_version(out, evaluate_version_and_build({
@@ -167,10 +136,7 @@ ManagedAppStatus resolve_catalog_status(const LocalInventoryItem& local, const C
             "Catalog freshness could not be verified within 72 hours.";
         out.auto_batch_eligible = false;
     }
-    if (!fresh) {
-        out.explicit_install_confirmation = true;
-        out.auto_batch_eligible = false;
-    }
+    if (!fresh) { out.explicit_install_confirmation = true; out.auto_batch_eligible = false; }
     return out;
 }
 

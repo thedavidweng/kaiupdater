@@ -29,6 +29,20 @@ struct MetadataReconcileResult {
     std::string error;
 };
 
+struct FileMetadata {
+    bool exists = false;
+    bool is_regular = false;
+    bool is_directory = false;
+    bool is_symlink = false;
+    std::uint64_t size = 0;
+    std::int64_t mtime_ticks = 0;
+};
+
+/// Captures type, size, and modification time in one metadata probe.
+bool probe_file_metadata(const std::filesystem::path& path,
+                         FileMetadata& out_metadata,
+                         std::string& out_error);
+
 /// Restores a missing primary from `.prev` and drops an uncommitted `.tmp`
 /// once a committed primary is present. A lone `.tmp` is left in place.
 MetadataReconcileResult reconcile_metadata_file(const std::filesystem::path& path);
@@ -52,7 +66,8 @@ void crash_process_if_stage(std::string_view stage, const std::filesystem::path&
 bool read_file_bounded(const std::filesystem::path& path,
                        std::size_t max_bytes,
                        std::string& out_text,
-                       std::string& out_error);
+                       std::string& out_error,
+                       const FileMetadata* probed_metadata = nullptr);
 
 /// Non-destructive file replacement: writes & flushes temp file, attempts rename,
 /// and if destination exists on filesystems disallowing overwrite-rename, preserves
