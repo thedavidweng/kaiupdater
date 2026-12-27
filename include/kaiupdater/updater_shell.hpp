@@ -66,7 +66,10 @@ private:
     };
 
     bool handle_worker_events();
-    void apply_app_update(std::size_t idx, const ManagedAppStatus& st);
+    void apply_app_update(std::size_t idx, ManagedAppStatus st);
+    void replace_inventory(std::vector<ManagedAppStatus> apps,
+                           std::vector<std::shared_ptr<const DecodedIcon>> icons,
+                           bool rebuild_rows);
     void refresh_rows();
     void update_duplicate_name_flags();
     bool step_modal(bool dirty);
@@ -79,7 +82,6 @@ private:
     void close_modal();
     void open_primary_action();
     void open_batch_confirm();
-    [[nodiscard]] std::string recovery_blocked_body(std::string_view blocked) const;
     void open_notes_modal();
     void open_diagnostics();
     void render_diagnostics_modal();
