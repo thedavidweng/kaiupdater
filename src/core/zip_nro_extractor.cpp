@@ -1,34 +1,29 @@
+#ifdef __SWITCH2__
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "kaiupdater/zip_nro_extractor.hpp"
 
 #include <cerrno>
 #include <cstdio>
 #include <memory>
 #include <unordered_set>
-#include <vector>
 
-#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 #include <zip.h>
 
+#include "kaiupdater/json_helpers.hpp"
 #include "kaiupdater/sha256.hpp"
 
 namespace kaiupdater {
 
 namespace {
 
-std::string ascii_lower(std::string_view s) {
-    std::string out;
-    out.reserve(s.size());
-    for (const unsigned char ch : s) {
-        out.push_back(ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + ('a' - 'A')) : static_cast<char>(ch));
-    }
-    return out;
-}
-
-bool is_documentation_name(std::string_view base) {
-    const std::string lower = ascii_lower(base);
-    std::string_view stem(lower);
+bool is_documentation_name(std::string_view lower_base) {
+    std::string_view stem(lower_base);
     if (stem.ends_with(".md")) {
         stem.remove_suffix(3);
     } else if (stem.ends_with(".txt")) {
@@ -87,7 +82,7 @@ bool path_is_safe(std::string_view name, std::string& err) {
 }
 
 bool protected_nro_member(std::string_view name) {
-    const std::string lower = ascii_lower(name);
+    const std::string lower = to_lower_ascii(name);
     if (lower.find("/kaihen/") != std::string::npos ||
         lower.find("/atmosphere/") != std::string::npos ||
         lower.find("/bootloader/") != std::string::npos ||
@@ -185,6 +180,7 @@ bool extract_single_nro_from_zip(const std::filesystem::path& zip_path,
     }
 
     std::unordered_set<std::string> paths;
+    paths.reserve(static_cast<std::size_t>(count));
     std::uint64_t total_size = 0;
     zip_stat_t nro{};
     bool found_nro = false;
@@ -222,7 +218,8 @@ bool extract_single_nro_from_zip(const std::filesystem::path& zip_path,
         }
 
         const auto path = directory ? name.substr(0, name.size() - 1) : name;
-        if (!paths.insert(ascii_lower(path)).second) {
+        const std::string lower_path = to_lower_ascii(path);
+        if (!paths.insert(lower_path).second) {
             return reject("ZIP contains a case-insensitive duplicate path");
         }
         if (entry.size > limits.max_total_uncompressed_bytes - total_size) {
@@ -233,8 +230,10 @@ bool extract_single_nro_from_zip(const std::filesystem::path& zip_path,
             continue;
         }
 
-        if (!ascii_lower(name).ends_with(".nro")) {
-            const auto base = name.substr(name.rfind('/') + 1);
+        if (!ascii_iends_with(lower_path, ".nro")) {
+            const std::string_view lower_view(lower_path);
+            const auto slash = lower_view.rfind('/');
+            const auto base = slash == std::string_view::npos ? lower_view : lower_view.substr(slash + 1);
             if (!is_documentation_name(base)) {
                 return reject("Multi-file resource archive is not supported in Contract 1");
             }
@@ -284,9 +283,10 @@ bool extract_single_nro_from_zip(const std::filesystem::path& zip_path,
 
     Sha256 hasher;
     std::uint64_t written = 0;
-    std::vector<std::uint8_t> buffer(64 * 1024);
+    constexpr std::size_t kBufferSize = 64 * 1024;
+    const auto buffer = std::make_unique_for_overwrite<std::uint8_t[]>(kBufferSize);
     for (;;) {
-        const auto bytes = zip_fread(member.get(), buffer.data(), buffer.size());
+        const auto bytes = zip_fread(member.get(), buffer.get(), kBufferSize);
         if (bytes < 0) {
             return fail(zip_failure("Invalid ZIP member data (size or CRC-32)", zip_file_get_error(member.get())));
         }
@@ -297,10 +297,10 @@ bool extract_single_nro_from_zip(const std::filesystem::path& zip_path,
         if (size > nro.size - written) {
             return fail("Extracted NRO size or CRC-32 does not match the central directory");
         }
-        if (std::fwrite(buffer.data(), 1, size, output.get()) != size) {
+        if (std::fwrite(buffer.get(), 1, size, output.get()) != size) {
             return fail("Failed writing extracted NRO");
         }
-        hasher.update(std::span(buffer.data(), size));
+        hasher.update(std::span(buffer.get(), size));
         written += size;
     }
     if (zip_fclose(member.release()) != 0 || written != nro.size) {
@@ -311,17 +311,11 @@ bool extract_single_nro_from_zip(const std::filesystem::path& zip_path,
     if (expected_hash && actual_hash != *expected_hash) {
         return fail("Extracted NRO SHA-256 does not match expected_extracted_nro_sha256");
     }
+    if (std::fflush(output.get()) != 0 || ::fsync(fileno(output.get())) != 0) {
+        return fail("Failed to sync extracted NRO staging file");
+    }
     if (std::fclose(output.release()) != 0) {
         return fail("Failed to close extracted NRO staging file");
-    }
-    const int fd = ::open(dest_staging_file_path.c_str(), O_RDONLY);
-    if (fd < 0) {
-        return fail("Failed to sync extracted NRO staging file");
-    }
-    const int sync_result = ::fsync(fd);
-    ::close(fd);
-    if (sync_result != 0) {
-        return fail("Failed to sync extracted NRO staging file");
     }
     out_extracted_sha256 = actual_hash;
     out_extracted_size = written;

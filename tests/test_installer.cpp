@@ -694,6 +694,40 @@ void test_recovery_conflict_path_and_cleanup() {
     assert(!std::filesystem::exists(cleanup_recovery.journal_path()));
     assert(disk_hash(target_abs) == new_hash);
 
+    write_bytes(target_abs, old_bytes);
+    const auto identical_status = make_app_status(entry, "0.1.0", old_hash, "v0.2.0", old_bytes, true);
+    int identical_moves = 0;
+    const kaiupdater::FsFaultHook corrupt_identical_backup = [&](std::string_view stage) {
+        if (stage == "move_before_swap") {
+            ++identical_moves;
+            if (identical_moves == 2) {
+                write_bytes(target_abs, old_bytes);
+                for (const auto& ent : std::filesystem::directory_iterator(sdmc / "config/kaiupdater/tmp")) {
+                    if (ent.path().filename().string().find("_backup.bak") != std::string::npos) {
+                        write_bytes(ent.path(), other_bytes);
+                    }
+                }
+                return false;
+            }
+        }
+        return true;
+    };
+    FakeHttpClient identical_http;
+    identical_http.nro_payload = old_bytes;
+    identical_http.sums_body = old_hash + "  Demo.nro\n";
+    kaiupdater::GitHubClient identical_gh(identical_http);
+    kaiupdater::InstallStateStore identical_state;
+    kaiupdater::TransactionInstaller identical_installer(sdmc);
+    const auto identical_rolled = identical_installer.install_nro(
+        identical_status, identical_gh, kaiupdater::AppConfig{}, identical_state, state_path, nullptr, nullptr, 2500,
+        kaiupdater::InstallFaultPoint::None, corrupt_identical_backup);
+    assert(!identical_rolled.ok);
+    assert(identical_rolled.rollback == kaiupdater::RollbackOutcome::Succeeded);
+    assert(!identical_rolled.recovery_required);
+    assert(!std::filesystem::exists(identical_installer.journal_path()));
+    assert(disk_hash(target_abs) == old_hash);
+    std::filesystem::remove_all(sdmc / "config/kaiupdater/tmp");
+
     // Rollback must not report success when the backup hash does not match.
     write_bytes(target_abs, old_bytes);
     int moves = 0;
