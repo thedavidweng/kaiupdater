@@ -13,6 +13,7 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -446,13 +447,15 @@ class AssetCacheTests(unittest.TestCase):
             os.chmod(inspector, 0o755)
             provider = CachedProvider()
             try:
-                document, report = discover(
-                    sources=_sources(),
-                    overrides=_overrides(),
-                    markdown=markdown,
-                    provider=provider,
-                    nro_inspect_bin=inspector,
-                )
+                with patch("tools.catalog.discovery_provider.shutil.copyfile") as copyfile:
+                    document, report = discover(
+                        sources=_sources(),
+                        overrides=_overrides(),
+                        markdown=markdown,
+                        provider=provider,
+                        nro_inspect_bin=inspector,
+                    )
+                copyfile.assert_not_called()
             finally:
                 provider.close()
 
@@ -481,6 +484,64 @@ class AssetCacheTests(unittest.TestCase):
             self.assertEqual(list(Path(provider._tempdir.name).iterdir()), [])
         finally:
             provider.close()
+
+    def test_concurrent_cached_asset_paths_share_one_download(self) -> None:
+        blob = b"cached-asset"
+        url = "https://github.com/example/shared/releases/download/v1/shared.nro"
+
+        class SlowProvider(GitHubHttpProvider):
+            def __init__(self) -> None:
+                super().__init__()
+                self.downloads = 0
+                self._download_lock = threading.Lock()
+
+            def _download_uncached(self, download_url: str, dest: Path, limit: int) -> None:
+                with self._download_lock:
+                    self.downloads += 1
+                time.sleep(0.02)
+                dest.write_bytes(blob)
+
+        provider = SlowProvider()
+        paths: list[Path] = []
+        contents: list[bytes] = []
+        errors: list[BaseException] = []
+        lock = threading.Lock()
+
+        def load() -> None:
+            try:
+                path = provider.cached_asset_path(url, len(blob))
+                data = path.read_bytes()
+                with lock:
+                    paths.append(path)
+                    contents.append(data)
+            except BaseException as exc:
+                with lock:
+                    errors.append(exc)
+
+        threads = [threading.Thread(target=load) for _ in range(6)]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join()
+        finally:
+            provider.close()
+
+        self.assertEqual(errors, [])
+        self.assertEqual(provider.downloads, 1)
+        self.assertEqual(len(set(paths)), 1)
+        self.assertEqual(contents, [blob] * 6)
+
+    def test_zip_member_extraction_is_capped(self) -> None:
+        from tools.catalog.asset_inspector import _extract_single_nro
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "big.zip"
+            with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as output:
+                output.writestr("switch/big.nro", b"x" * 2048)
+            with patch("tools.catalog.asset_inspector.MAX_DOWNLOAD_BYTES", 1024):
+                self.assertIsNone(_extract_single_nro(archive, root))
 
 
 class ParallelDeterminismTests(unittest.TestCase):
@@ -566,6 +627,23 @@ class ParseShapeTests(unittest.TestCase):
 
 
 class RepeatedRunReconciliationTests(unittest.TestCase):
+    def test_reconcile_deep_copies_override_values(self) -> None:
+        nested = {
+            "default_target_rel": "switch/example.nro",
+            "identity_aliases": [{"normalized_title": "example", "normalized_author": "author"}],
+        }
+        _merged_sources, merged_overrides = reconcile_pr_state(
+            main_sources=_sources(),
+            main_overrides={"schema_version": 1, "overrides": {"example": nested}},
+            base_sources=_sources(),
+            base_overrides={"schema_version": 1, "overrides": {}},
+            pr_sources=_sources(),
+            pr_overrides={"schema_version": 1, "overrides": {}},
+        )
+
+        merged_overrides["overrides"]["example"]["identity_aliases"][0]["normalized_title"] = "mutated"
+        self.assertEqual(nested["identity_aliases"][0]["normalized_title"], "example")
+
     def test_repeated_runs_preserve_human_edits_rejections_and_main_approvals(self) -> None:
         provider = FakeProvider()
         provider.add(8, "Rix565/ouncedonut")

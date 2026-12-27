@@ -67,6 +67,55 @@ class RepoMetadataProvider(Protocol):
         """Write at most `limit` bytes of a release asset to dest."""
 
 
+_MISSING = object()
+
+
+class _SingleFlightCache:
+    def __init__(self) -> None:
+        self._inflight: dict[Any, dict[str, Any]] = {}
+        self._lock = threading.Lock()
+
+    def get_or_load(
+        self,
+        key: Any,
+        cache: dict[Any, Any],
+        cache_key: Any,
+        loader: Callable[[], Any],
+        valid: Callable[[Any], bool] | None = None,
+    ) -> Any:
+        with self._lock:
+            cached = cache.get(cache_key, _MISSING)
+            if cached is not _MISSING and (valid is None or valid(cached)):
+                return cached
+            state = self._inflight.get(key)
+            owner = state is None
+            if owner:
+                state = {"event": threading.Event(), "error": None, "result": None}
+                self._inflight[key] = state
+        assert state is not None
+        if owner:
+            error: BaseException | None = None
+            result: Any = None
+            try:
+                result = loader()
+            except BaseException as exc:
+                error = exc
+            with self._lock:
+                if error is None:
+                    cache[cache_key] = result
+                    state["result"] = result
+                state["error"] = error
+                self._inflight.pop(key, None)
+                state["event"].set()
+            if error is not None:
+                raise error
+            return result
+        state["event"].wait()
+        if state["error"] is not None:
+            raise state["error"]
+        return state["result"]
+
+
 def _json_int(value: Any, default: int = 0) -> int:
     return value if isinstance(value, int) and not isinstance(value, bool) else default
 
@@ -88,14 +137,13 @@ class GitHubHttpProvider:
         self._timeout = timeout
         self._tempdir = tempfile.TemporaryDirectory(prefix="kaiupdater-asset-cache-")
         self._asset_cache: dict[str, Path] = {}
-        self._asset_inflight: dict[str, dict[str, Any]] = {}
-        self._asset_lock = threading.Lock()
+        self._asset_singleflight = _SingleFlightCache()
+        self._asset_index_lock = threading.Lock()
         self._next_asset_index = 0
         self._repo_slug_cache: dict[tuple[str, str], RepoMetadata | None] = {}
         self._repo_id_cache: dict[int, RepoMetadata | None] = {}
         self._releases_cache: dict[tuple[str, str], list[ReleaseSummary]] = {}
-        self._memo_inflight: dict[tuple[str, Any], dict[str, Any]] = {}
-        self._memo_lock = threading.Lock()
+        self._memo_singleflight = _SingleFlightCache()
         self._closed = False
 
     def __enter__(self) -> "GitHubHttpProvider":
@@ -178,56 +226,41 @@ class GitHubHttpProvider:
             return None
         return _zip_member_names(path)
 
-    def download(self, url: str, dest: Path, limit: int) -> None:
+    def cached_asset_path(self, url: str, limit: int) -> Path:
         cached = self._cached_asset(url, limit)
         if cached.stat().st_size > limit:
             raise DiscoveryError(f"asset exceeded {limit} bytes: {url}")
+        return cached
+
+    def download(self, url: str, dest: Path, limit: int) -> None:
+        cached = self.cached_asset_path(url, limit)
         dest.parent.mkdir(parents=True, exist_ok=True)
         if dest.absolute() != cached.absolute():
             shutil.copyfile(cached, dest)
 
     def _cached_asset(self, url: str, limit: int) -> Path:
-        with self._asset_lock:
-            cached = self._asset_cache.get(url)
-            if cached is not None and cached.is_file():
-                return cached
-            state = self._asset_inflight.get(url)
-            owner = state is None
-            if owner:
-                state = {"event": threading.Event(), "error": None}
-                self._asset_inflight[url] = state
+        def load() -> Path:
+            with self._asset_index_lock:
                 asset_index = self._next_asset_index
                 self._next_asset_index += 1
-        assert state is not None
-        if owner:
             path = Path(self._tempdir.name) / f"asset-{asset_index}.bin"
-            error: BaseException | None = None
             try:
                 self._download_uncached(url, path, limit)
-            except BaseException as exc:
-                error = exc
-            if error is not None:
+            except BaseException:
                 try:
                     path.unlink(missing_ok=True)
                 except OSError:
                     pass
-            with self._asset_lock:
-                if error is None:
-                    self._asset_cache[url] = path
-                state["error"] = error
-                self._asset_inflight.pop(url, None)
-                state["event"].set()
-            if error is not None:
-                raise error
+                raise
             return path
-        state["event"].wait()
-        if state["error"] is not None:
-            raise state["error"]
-        with self._asset_lock:
-            cached = self._asset_cache.get(url)
-        if cached is None:
-            raise DiscoveryError(f"asset download failed: {url}")
-        return cached
+
+        return self._asset_singleflight.get_or_load(
+            url,
+            self._asset_cache,
+            url,
+            load,
+            lambda cached: isinstance(cached, Path) and cached.is_file(),
+        )
 
     def _download_uncached(self, url: str, dest: Path, limit: int) -> None:
         if parse_https_url(url, case_insensitive_scheme=True) is None:
@@ -250,37 +283,7 @@ class GitHubHttpProvider:
         cache: dict[Any, Any],
         loader: Callable[[], Any],
     ) -> Any:
-        memo_key = (namespace, key)
-        with self._memo_lock:
-            if key in cache:
-                return cache[key]
-            state = self._memo_inflight.get(memo_key)
-            owner = state is None
-            if owner:
-                state = {"event": threading.Event(), "error": None}
-                self._memo_inflight[memo_key] = state
-        assert state is not None
-        if owner:
-            error: BaseException | None = None
-            result: Any = None
-            try:
-                result = loader()
-            except BaseException as exc:
-                error = exc
-            with self._memo_lock:
-                if error is None:
-                    cache[key] = result
-                state["error"] = error
-                self._memo_inflight.pop(memo_key, None)
-                state["event"].set()
-            if error is not None:
-                raise error
-            return result
-        state["event"].wait()
-        if state["error"] is not None:
-            raise state["error"]
-        with self._memo_lock:
-            return cache[key]
+        return self._memo_singleflight.get_or_load((namespace, key), cache, key, loader)
 
     def _get_json(self, path: str, missing_ok: bool) -> Any:
         request = urllib.request.Request(GITHUB_API + path, headers=self._headers())

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import copy
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from fnmatch import fnmatchcase
@@ -26,6 +27,7 @@ from tools.catalog.github_api import (
 )
 
 MAX_DIGESTLESS_REVALIDATE_SECONDS = 86400
+CACHE_FLUSH_DIRTY_INTERVAL = 16
 MAX_ZIP_ENTRIES = 512
 MAX_ZIP_BYTES = 512 * 1024 * 1024
 MAX_MANIFEST_BYTES = 1024 * 1024
@@ -97,6 +99,8 @@ def checksum_assets(release: Release, asset: Asset) -> list[Asset]:
 
 def manifest_hashes(text: str, manifest: Asset, asset: Asset) -> set[str]:
     hashes = set()
+    asset_name = asset.name.lower()
+    manifest_matches_asset = manifest.name.lower() == asset_name + ".sha256"
     for line in text.splitlines():
         line = line.strip()
         gnu = GNU_SHA256_LINE.fullmatch(line)
@@ -105,9 +109,9 @@ def manifest_hashes(text: str, manifest: Asset, asset: Asset) -> set[str]:
             hashes.add(gnu[1].lower())
         elif bsd and bsd[1].removeprefix("./") == asset.name:
             hashes.add(bsd[2].lower())
-        elif manifest.name.lower() == asset.name.lower() + ".sha256" and eligibility.is_sha256_hex(line):
+        elif manifest_matches_asset and eligibility.is_sha256_hex(line):
             hashes.add(line.lower())
-    if manifest.name.lower() == asset.name.lower() + ".sha256" and not hashes:
+    if manifest_matches_asset and not hashes:
         raise InvalidArtifact("asset checksum file has no valid SHA-256")
     return hashes
 
@@ -145,12 +149,13 @@ def regular_zip_members(archive: zipfile.ZipFile) -> dict[str, zipfile.ZipInfo]:
         raw_path = info.orig_filename
         path = raw_path.removesuffix("/")
         mode = stat.S_IFMT(info.external_attr >> 16)
+        folded = path.casefold()
         if (info.flag_bits & 1 or mode not in (0, stat.S_IFREG, stat.S_IFDIR)
                 or any(part in ("", ".", "..") for part in path.split("/"))
                 or any(char in "\\:" or ord(char) < 32 or ord(char) == 127 for char in path)
-                or path.casefold() in seen):
+                or folded in seen):
             raise InvalidArtifact("ZIP contains an unsafe or colliding path or entry")
-        seen.add(path.casefold())
+        seen.add(folded)
         if not info.is_dir() and mode != stat.S_IFDIR:
             files[path] = info
     return files
@@ -181,7 +186,11 @@ class Inspector:
         self.directory = directory
         self.now = now
         self._lock = threading.Lock()
+        self._flush_lock = threading.Lock()
         self._scratch_seq = 0
+        self._cache_version = 0
+        self._cache_persisted_version = 0
+        self._cache_dirty_updates = 0
         version = subprocess.run([self.binary, "--version"], check=True, capture_output=True, timeout=10)
         self.parser_version = json.loads(version.stdout)["parser_version"]
 
@@ -191,6 +200,37 @@ class Inspector:
             scratch = self.directory / f"work-{self._scratch_seq}"
         scratch.mkdir(parents=True, exist_ok=True)
         return scratch
+
+    def _mark_cache_dirty_locked(self) -> tuple[int, dict] | None:
+        self._cache_version += 1
+        if self.cache_path is None:
+            return None
+        self._cache_dirty_updates += 1
+        if self._cache_dirty_updates < CACHE_FLUSH_DIRTY_INTERVAL:
+            return None
+        self._cache_dirty_updates = 0
+        return self._cache_version, copy.deepcopy(self.cache)
+
+    def _write_cache_snapshot(self, snapshot: tuple[int, dict]) -> None:
+        if self.cache_path is None:
+            return
+        version, payload = snapshot
+        with self._flush_lock:
+            if version <= self._cache_persisted_version:
+                return
+            write_json_atomic(self.cache_path, payload)
+            self._cache_persisted_version = version
+
+    def flush_cache(self) -> None:
+        if self.cache_path is None:
+            return
+        with self._flush_lock:
+            persisted_version = self._cache_persisted_version
+        with self._lock:
+            if self._cache_version == persisted_version:
+                return
+            snapshot = (self._cache_version, copy.deepcopy(self.cache))
+        self._write_cache_snapshot(snapshot)
 
     def _cached(self, cache: dict, key: str, digest: str):
         item = cache.get(key)
@@ -234,6 +274,9 @@ class Inspector:
                 with self._lock:
                     cached["manifests"] = manifest_key
                     cached["value"]["upstream_digest_verified"] = bool(expected)
+                    snapshot = self._mark_cache_dirty_locked()
+                if snapshot is not None:
+                    self._write_cache_snapshot(snapshot)
                 return cached["value"]
 
             member = override.get("zip_nro_member")
@@ -257,8 +300,9 @@ class Inspector:
             inspection["metadata"] = meta
             with self._lock:
                 cache[key] = {"verified_at": timestamp(self.now), "value": inspection, "manifests": manifest_key}
-                if self.cache_path is not None:
-                    write_json_atomic(self.cache_path, self.cache)
+                snapshot = self._mark_cache_dirty_locked()
+            if snapshot is not None:
+                self._write_cache_snapshot(snapshot)
             return inspection
         finally:
             for item in scratch.glob("*"):
@@ -389,6 +433,7 @@ def refresh(sources: dict, rules: dict, previous: dict, inspector: Inspector, *,
     if manual:
         catalog["manual_updates"] = manual
     require_valid(schema_validator.validate_catalog(catalog))
+    inspector.flush_cache()
     return catalog
 
 
