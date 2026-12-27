@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <optional>
 #include <unordered_set>
 #include <utility>
 
@@ -38,7 +39,6 @@ UiAppRow to_ui_row(const ManagedAppStatus& st, std::shared_ptr<const DecodedIcon
     r.installed = st.local.installed;
     if (st.release.has_value()) {
         r.remote_version = st.release->tag_name;
-        r.release_notes = st.release->body;
     }
     if (!st.remote_nacp_version.empty()) r.remote_version = st.remote_nacp_version;
     r.status = st.status;
@@ -55,6 +55,148 @@ UiAppRow to_ui_row(const ManagedAppStatus& st, std::shared_ptr<const DecodedIcon
     r.can_select_asset = !st.candidate_assets.empty();
     r.icon = std::move(icon);
     return r;
+}
+
+bool matches_bound_source(const ManagedAppStatus& app, const CatalogCandidate& option) {
+    if (!app.binding || app.binding->repo_slug.empty()) return false;
+    if (option.package_id.empty()) {
+        return app.binding->source_kind == SourceKind::CustomRepo &&
+               option.repo_slug == app.binding->repo_slug;
+    }
+    return app.binding->source_kind == SourceKind::CatalogPackage &&
+           option.package_id == app.binding->package_id;
+}
+
+std::string format_source_candidate_body(const ManagedAppStatus& app,
+                                         const UiAppRow& row,
+                                         const CatalogCandidate& candidate,
+                                         std::size_t candidate_index) {
+    std::size_t capacity = 128 + row.name.size() + row.local_version.size() +
+                           candidate.canonical_repo_url.size() + app.status_detail.size();
+    if (app.binding) capacity += app.binding->repo_slug.size() + 32;
+    for (const auto& option : app.catalog_candidates) {
+        capacity += option.repo_slug.size() + 64;
+    }
+    std::string body;
+    body.reserve(capacity);
+    body.append("Installed app: ").append(row.name).append(" (");
+    if (row.local_version.empty()) body.append("version unavailable");
+    else body.append(row.local_version);
+    body.append(")\n");
+    if (app.binding && !app.binding->repo_slug.empty()) {
+        body.append("Current binding: ").append(app.binding->repo_slug);
+        body.append(app.binding->source_kind == SourceKind::CustomRepo ? " (custom source)\n" : "\n");
+    }
+    body.append(candidate.canonical_repo_url).append(1, '\n');
+    if (candidate.package_id.empty()) body.append("Source type: Custom repository");
+    else body.append("Channel: ").append(catalog_channel_label(candidate.channel));
+    if (matches_bound_source(app, candidate)) body.append(" (current binding)");
+    body.append(1, '\n').append(app.status_detail);
+    if (app.catalog_candidates.size() > 1) {
+        body.append("\nSource ").append(std::to_string(candidate_index + 1)).append(1, '/')
+            .append(std::to_string(app.catalog_candidates.size()))
+            .append("   Up / Down to browse all sources");
+        for (const auto& option : app.catalog_candidates) {
+            body.append(1, '\n').append(option.repo_slug).append(" (")
+                .append(option.package_id.empty() ? "Custom" : catalog_channel_label(option.channel))
+                .append(matches_bound_source(app, option) ? ", current binding)" : ")");
+        }
+    }
+    return body;
+}
+
+std::string format_single_install_body(const ManagedAppStatus& app, const UiAppRow& row) {
+    std::size_t capacity = 256 + app.status_detail.size() + row.repo.size() + row.target_rel.size();
+    if (app.release) capacity += app.release->tag_name.size();
+    if (app.selected_asset) capacity += app.selected_asset->name.size();
+    std::string body;
+    body.reserve(capacity);
+    if (!app.has_cryptographic_verification &&
+        app.status_detail.find(kLocalHashOnlyLabel) == std::string::npos) {
+        body.append(kLocalHashOnlyLabel).append(1, '\n');
+    }
+    body.append(app.status_detail);
+    body.append("\nSource: ").append(row.repo)
+        .append("\nTarget: sdmc:/").append(row.target_rel)
+        .append("\nRelease: ").append(app.release->tag_name)
+        .append("\nAsset: ").append(app.selected_asset->name);
+    if (app.catalog_status == CatalogAppStatus::StaleMetadata ||
+        (app.binding && app.binding->source_kind == SourceKind::CatalogPackage &&
+         app.freshness == ReleaseFreshness::StaleCache)) {
+        body.append("\nWARNING: Catalog metadata freshness could not be verified.");
+    }
+    if (app.has_cryptographic_verification) {
+        body.append("\nThe download will be checked against a known SHA-256 checksum.");
+    }
+    return body;
+}
+
+std::string format_batch_confirm_body(const std::vector<ManagedAppStatus>& apps,
+                                      const std::vector<std::size_t>& indices) {
+    std::size_t capacity = 64;
+    for (const auto& app : apps) {
+        capacity += app.local.entry.name.size() + 96;
+        if (app.catalog_status == CatalogAppStatus::ManualUpdate) {
+            capacity += std::string_view(app.status_detail).substr(0, app.status_detail.find('\n')).size();
+        }
+    }
+    std::string body;
+    body.reserve(capacity);
+    body.append(std::to_string(indices.size())).append(" eligible apps");
+    std::size_t index_cursor = 0;
+    for (std::size_t i = 0; i < apps.size(); ++i) {
+        while (index_cursor < indices.size() && indices[index_cursor] < i) ++index_cursor;
+        if (index_cursor < indices.size() && indices[index_cursor] == i) continue;
+        const auto& app = apps[i];
+        std::string_view reason = app_status_label(app);
+        if (app.catalog_status == CatalogAppStatus::ManualUpdate) {
+            reason = std::string_view(app.status_detail).substr(0, app.status_detail.find('\n'));
+        } else if (app.binding && app.binding->source_switched_pending_install) {
+            reason = "Source replacement requires confirmation";
+        } else if (app.status == UpdateStatus::NotInstalled) {
+            reason = "Separate installation required";
+        } else if (app.status == UpdateStatus::UpdateAvailable) {
+            if (app.catalog_status == CatalogAppStatus::StaleMetadata) reason = "Stale metadata";
+            else if (!app.has_cryptographic_verification) reason = kLocalHashOnlyLabel;
+            else if (!app.auto_batch_eligible) reason = "Manual confirmation required";
+        }
+        body.append(1, '\n').append(app.local.entry.name).append(": ").append(reason);
+    }
+    return body;
+}
+
+std::string format_diagnostics_body(const KaihenDiagnosticsReport& report) {
+    constexpr std::string_view kRuntimeHeader = "# Live libkaihen Runtime\n";
+    constexpr std::string_view kSystemJsonHeader = "\n\n# Shared Libraries\n";
+    constexpr std::string_view kFooter =
+        "\n\nRead-only diagnostic: KaiUpdater never modifies kaiHEN, hbmenu, plugins, or bootstrap.bin.";
+    const std::string runtime = report.format_runtime_summary();
+    const std::string system_json = report.format_system_json_summary();
+    std::string body;
+    body.reserve(kRuntimeHeader.size() + runtime.size() + kSystemJsonHeader.size() +
+                 system_json.size() + kFooter.size());
+    body.append(kRuntimeHeader).append(runtime)
+        .append(kSystemJsonHeader).append(system_json)
+        .append(kFooter);
+    return body;
+}
+
+std::string format_recovery_blocked_body(std::string_view blocked, std::string_view recovery_detail) {
+    constexpr std::string_view kPrefix = "Recovery needed: ";
+    constexpr std::string_view kBlockedSuffix = " are blocked because a previous update didn't finish cleanly.";
+    constexpr std::string_view kDetailsPrefix = "\nDetails: ";
+    constexpr std::string_view kRecoveryFooter =
+        "\nRestart KaiUpdater to retry recovery. If it is still blocked, journal.json or state.json in "
+        "sdmc:/config/kaiupdater/ may be damaged; check them and the files in sdmc:/config/kaiupdater/tmp/.";
+    if (recovery_detail.starts_with(kPrefix)) recovery_detail.remove_prefix(kPrefix.size());
+    std::string body;
+    body.reserve(blocked.size() + kBlockedSuffix.size() +
+                 (recovery_detail.empty() ? 0 : kDetailsPrefix.size() + recovery_detail.size()) +
+                 kRecoveryFooter.size());
+    body.append(blocked).append(kBlockedSuffix);
+    if (!recovery_detail.empty()) body.append(kDetailsPrefix).append(recovery_detail);
+    body.append(kRecoveryFooter);
+    return body;
 }
 
 bool row_visible(const ManagedAppStatus& app, InventoryFilter filter) {
@@ -123,14 +265,28 @@ const char* inventory_filter_label(InventoryFilter filter) {
 void UpdaterController::update_duplicate_name_flags() {
     duplicate_name_flags_.assign(raw_apps_.size(), false);
     std::unordered_set<std::string_view> seen_names;
-    std::unordered_set<std::string_view> repeated_names;
+    seen_names.reserve(raw_apps_.size());
+    std::optional<std::unordered_set<std::string_view>> repeated_names;
     for (const auto& app : raw_apps_) {
         const auto& name = app.local.entry.name;
-        if (!seen_names.insert(name).second) repeated_names.insert(name);
+        if (!seen_names.insert(name).second) {
+            if (!repeated_names) repeated_names.emplace();
+            repeated_names->insert(name);
+        }
     }
+    if (!repeated_names) return;
     for (std::size_t i = 0; i < raw_apps_.size(); ++i) {
-        duplicate_name_flags_[i] = repeated_names.contains(raw_apps_[i].local.entry.name);
+        duplicate_name_flags_[i] = repeated_names->contains(raw_apps_[i].local.entry.name);
     }
+}
+
+void UpdaterController::replace_inventory(std::vector<ManagedAppStatus> apps,
+                                          std::vector<std::shared_ptr<const DecodedIcon>> icons,
+                                          bool rebuild_rows) {
+    raw_apps_ = std::move(apps);
+    icons_ = std::move(icons);
+    update_duplicate_name_flags();
+    if (rebuild_rows) refresh_rows();
 }
 
 void UpdaterController::refresh_rows() {
@@ -163,13 +319,13 @@ void UpdaterController::set_filter(InventoryFilter filter) {
     refresh_rows();
 }
 
-void UpdaterController::apply_app_update(std::size_t idx, const ManagedAppStatus& st) {
+void UpdaterController::apply_app_update(std::size_t idx, ManagedAppStatus st) {
     if (idx >= raw_apps_.size()) return;
     const bool was_visible = row_visible(raw_apps_[idx], view_.active_filter);
     const bool was_update = raw_apps_[idx].status == UpdateStatus::UpdateAvailable;
     const bool is_update = st.status == UpdateStatus::UpdateAvailable;
     const bool now_visible = row_visible(st, view_.active_filter);
-    raw_apps_[idx] = st;
+    raw_apps_[idx] = std::move(st);
     if (was_visible != now_visible) {
         refresh_rows();
         return;
@@ -178,8 +334,8 @@ void UpdaterController::apply_app_update(std::size_t idx, const ManagedAppStatus
         view_.update_count += is_update ? 1 : -1;
     }
     if (!now_visible) return;
-    const auto it = std::ranges::find(row_indices_, idx);
-    if (it == row_indices_.end()) {
+    const auto it = std::lower_bound(row_indices_.begin(), row_indices_.end(), idx);
+    if (it == row_indices_.end() || *it != idx) {
         refresh_rows();
         return;
     }
@@ -217,19 +373,10 @@ bool UpdaterController::handle_worker_events() {
                 view_.rate_limit_label = ev.rate_limit_label;
             }
             if (!ev.ok) {
-                raw_apps_.clear();
-                icons_.clear();
-                update_duplicate_name_flags();
-                refresh_rows();
-                view_.rows.clear();
+                replace_inventory({}, {}, true);
                 view_.banner = ev.text;
-                view_.selected = 0;
-                view_.scroll_offset = 0;
             } else {
-                raw_apps_ = std::move(ev.apps);
-                icons_ = std::move(ev.icons);
-                update_duplicate_name_flags();
-                refresh_rows();
+                replace_inventory(std::move(ev.apps), std::move(ev.icons), true);
                 view_.banner = ev.text.empty() ? "Press X to check for updates" : ev.text;
             }
             if (view_.recovery_required) {
@@ -243,7 +390,7 @@ bool UpdaterController::handle_worker_events() {
             break;
 
         case WorkerEvent::Kind::CheckProgress:
-            apply_app_update(ev.index, ev.single_app);
+            apply_app_update(ev.index, std::move(ev.single_app));
             if (!ev.rate_limit_label.empty()) {
                 view_.rate_limit_label = ev.rate_limit_label;
             }
@@ -254,10 +401,7 @@ bool UpdaterController::handle_worker_events() {
         case WorkerEvent::Kind::CheckFinished:
             view_.busy = false;
             if (ev.ok) {
-                raw_apps_ = std::move(ev.apps);
-                icons_ = std::move(ev.icons);
-                update_duplicate_name_flags();
-                refresh_rows();
+                replace_inventory(std::move(ev.apps), std::move(ev.icons), true);
             }
             if (!ev.rate_limit_label.empty()) {
                 view_.rate_limit_label = ev.rate_limit_label;
@@ -277,7 +421,7 @@ bool UpdaterController::handle_worker_events() {
             break;
 
         case WorkerEvent::Kind::InstallItemDone:
-            apply_app_update(ev.index, ev.single_app);
+            apply_app_update(ev.index, std::move(ev.single_app));
             if (ev.recovery_required) {
                 view_.recovery_required = true;
                 if (!ev.text.empty()) recovery_detail_ = ev.text;
@@ -310,19 +454,21 @@ bool UpdaterController::handle_worker_events() {
                 view_.modal_body = ev.text;
             }
             [[fallthrough]];
-        case WorkerEvent::Kind::InventoryChanged:
-            raw_apps_ = std::move(ev.apps);
-            icons_ = std::move(ev.icons);
-            update_duplicate_name_flags();
+        case WorkerEvent::Kind::InventoryChanged: {
+            const bool focus_valid = ev.ok && ev.focus_index && *ev.focus_index < ev.apps.size();
+            replace_inventory(std::move(ev.apps), std::move(ev.icons), false);
+            if (focus_valid) view_.active_filter = InventoryFilter::All;
             refresh_rows();
-            if (ev.ok && ev.focus_index && *ev.focus_index < raw_apps_.size()) {
-                set_filter(InventoryFilter::All);
-                const auto row = std::ranges::find(row_indices_, *ev.focus_index);
-                view_.selected = static_cast<std::size_t>(row - row_indices_.begin());
-                ensure_selection_visible();
-                open_primary_action();
+            if (focus_valid) {
+                const auto row = std::lower_bound(row_indices_.begin(), row_indices_.end(), *ev.focus_index);
+                if (row != row_indices_.end() && *row == *ev.focus_index) {
+                    view_.selected = static_cast<std::size_t>(row - row_indices_.begin());
+                    ensure_selection_visible();
+                    open_primary_action();
+                }
             }
             break;
+        }
 
         case WorkerEvent::Kind::ReleaseNotesLoaded:
             if (view_.modal == ModalKind::ReleaseNotes && notes_index_ == ev.index) {
@@ -471,12 +617,9 @@ void UpdaterController::request_source_keyboard(bool bind) {
 }
 
 void UpdaterController::render_diagnostics_modal() {
-    const auto& report = view_.kaihen_diagnostics;
     view_.modal = ModalKind::Diagnostics;
     view_.modal_title = kDiagnosticsMenuItem;
-    view_.modal_body = "# Live libkaihen Runtime\n" + report.format_runtime_summary() +
-        "\n\n# Shared Libraries\n" + report.format_system_json_summary() +
-        "\n\nRead-only diagnostic: KaiUpdater never modifies kaiHEN, hbmenu, plugins, or bootstrap.bin.";
+    view_.modal_body = format_diagnostics_body(view_.kaihen_diagnostics);
 }
 
 void UpdaterController::open_diagnostics() {
@@ -517,37 +660,8 @@ void UpdaterController::on_keyboard_submitted(const SwkbdResult& result) {
 
 void UpdaterController::show_source_candidate() {
     const auto& app = raw_apps_[pending_indices_.front()];
-    const auto& candidate = app.catalog_candidates[candidate_index_];
-    const auto& row = view_.rows[view_.selected];
-    const auto matches_bound = [&](const CatalogCandidate& option) {
-        if (!app.binding || app.binding->repo_slug.empty()) return false;
-        if (option.package_id.empty()) {
-            return app.binding->source_kind == SourceKind::CustomRepo &&
-                   option.repo_slug == app.binding->repo_slug;
-        }
-        return app.binding->source_kind == SourceKind::CatalogPackage &&
-               option.package_id == app.binding->package_id;
-    };
-    view_.modal_body = "Installed app: " + row.name + " (" +
-        (row.local_version.empty() ? "version unavailable" : row.local_version) + ")\n";
-    if (app.binding && !app.binding->repo_slug.empty()) {
-        view_.modal_body += "Current binding: " + app.binding->repo_slug +
-            (app.binding->source_kind == SourceKind::CustomRepo ? " (custom source)\n" : "\n");
-    }
-    view_.modal_body += candidate.canonical_repo_url + "\n" +
-        (candidate.package_id.empty() ? std::string("Source type: Custom repository")
-                                      : "Channel: " + std::string(catalog_channel_label(candidate.channel))) +
-        (matches_bound(candidate) ? " (current binding)" : "") +
-        "\n" + app.status_detail;
-    if (app.catalog_candidates.size() > 1) {
-        view_.modal_body += "\nSource " + std::to_string(candidate_index_ + 1) + "/" +
-            std::to_string(app.catalog_candidates.size()) + "   Up / Down to browse all sources";
-        for (const auto& option : app.catalog_candidates) {
-            view_.modal_body += "\n" + option.repo_slug + " (" +
-                (option.package_id.empty() ? "Custom" : catalog_channel_label(option.channel)) +
-                (matches_bound(option) ? ", current binding)" : ")");
-        }
-    }
+    view_.modal_body = format_source_candidate_body(app, view_.rows[view_.selected],
+                                                    app.catalog_candidates[candidate_index_], candidate_index_);
 }
 
 void UpdaterController::open_primary_action() {
@@ -582,7 +696,7 @@ void UpdaterController::open_primary_action() {
     if (view_.recovery_required) {
         view_.modal = ModalKind::Error;
         view_.modal_title = "Recovery Required";
-        view_.modal_body = recovery_blocked_body("Installs");
+        view_.modal_body = format_recovery_blocked_body("Installs", recovery_detail_);
         return;
     }
     if (!can_install_app(app)) {
@@ -605,54 +719,19 @@ void UpdaterController::open_primary_action() {
         reinstall ? "Reinstall Latest" : unusual_version ? "Overwrite" :
         app.status == UpdateStatus::NotInstalled ? "Install" : "Update";
     view_.modal_title = view_.modal_confirm_label + " " + row.name;
-    view_.modal_body = app.status_detail;
-    if (!app.has_cryptographic_verification && view_.modal_body.find(kLocalHashOnlyLabel) == std::string::npos) {
-        view_.modal_body = std::string(kLocalHashOnlyLabel) + "\n" + view_.modal_body;
-    }
-    view_.modal_body += "\nSource: " + row.repo + "\nTarget: sdmc:/" + row.target_rel +
-                       "\nRelease: " + app.release->tag_name + "\nAsset: " + app.selected_asset->name;
-    if (app.catalog_status == CatalogAppStatus::StaleMetadata ||
-        (app.binding && app.binding->source_kind == SourceKind::CatalogPackage && app.freshness == ReleaseFreshness::StaleCache)) {
-        view_.modal_body += "\nWARNING: Catalog metadata freshness could not be verified.";
-    }
-    if (app.has_cryptographic_verification) view_.modal_body += "\nThe download will be checked against a known SHA-256 checksum.";
-}
-
-std::string UpdaterController::recovery_blocked_body(std::string_view blocked) const {
-    constexpr std::string_view kPrefix = "Recovery needed: ";
-    std::string detail = recovery_detail_;
-    if (detail.starts_with(kPrefix)) detail.erase(0, kPrefix.size());
-    std::string body = std::string(blocked) + " are blocked because a previous update didn't finish cleanly.";
-    if (!detail.empty()) body += "\nDetails: " + detail;
-    body += "\nRestart KaiUpdater to retry recovery. If it is still blocked, journal.json or state.json in "
-            "sdmc:/config/kaiupdater/ may be damaged; check them and the files in sdmc:/config/kaiupdater/tmp/.";
-    return body;
+    view_.modal_body = format_single_install_body(app, row);
 }
 
 void UpdaterController::open_batch_confirm() {
     if (view_.recovery_required) {
         view_.modal = ModalKind::Error;
         view_.modal_title = "Recovery Required";
-        view_.modal_body = recovery_blocked_body("Batch updates");
+        view_.modal_body = format_recovery_blocked_body("Batch updates", recovery_detail_);
         return;
     }
     const auto indices = select_batch_update_indices(raw_apps_);
     view_.notes_scroll = 0;
-    view_.modal_body = std::to_string(indices.size()) + " eligible apps";
-    for (std::size_t i = 0; i < raw_apps_.size(); ++i) {
-        if (std::binary_search(indices.begin(), indices.end(), i)) continue;
-        const auto& app = raw_apps_[i];
-        std::string reason = app_status_label(app);
-        if (app.catalog_status == CatalogAppStatus::ManualUpdate) reason = app.status_detail.substr(0, app.status_detail.find('\n'));
-        else if (app.binding && app.binding->source_switched_pending_install) reason = "Source replacement requires confirmation";
-        else if (app.status == UpdateStatus::NotInstalled) reason = "Separate installation required";
-        else if (app.status == UpdateStatus::UpdateAvailable) {
-            if (app.catalog_status == CatalogAppStatus::StaleMetadata) reason = "Stale metadata";
-            else if (!app.has_cryptographic_verification) reason = kLocalHashOnlyLabel;
-            else if (!app.auto_batch_eligible) reason = "Manual confirmation required";
-        }
-        view_.modal_body += "\n" + app.local.entry.name + ": " + reason;
-    }
+    view_.modal_body = format_batch_confirm_body(raw_apps_, indices);
     if (indices.empty()) {
         view_.modal = ModalKind::ReleaseNotes;
         view_.modal_title = "No Eligible Batch Updates";
@@ -676,9 +755,10 @@ void UpdaterController::open_notes_modal() {
     view_.notes_scroll = 0;
     view_.modal_title = row.name + (row.remote_version.empty() ? "" : (" " + row.remote_version));
     notes_index_ = row_indices_[view_.selected];
-    view_.modal_body = row.release_notes;
+    const auto& release = raw_apps_[*notes_index_].release;
+    view_.modal_body = release ? release->body : "";
     if (view_.modal_body.empty()) {
-        if (raw_apps_[*notes_index_].release) {
+        if (release) {
             view_.modal_body = "Loading release notes from GitHub...";
             worker_.start_release_notes(*notes_index_);
         } else {

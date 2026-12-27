@@ -753,6 +753,59 @@ void test_menu_action_dispatch() {
     assert(ctrl.view().modal == ModalKind::Diagnostics);
 }
 
+void test_release_notes_read_inventory_body_without_row_copy() {
+    using namespace kaiupdater;
+    MockWorker worker;
+    UpdaterController ctrl(worker);
+    WorkerEvent inv;
+    inv.kind = WorkerEvent::Kind::InventoryLoaded;
+    inv.ok = true;
+    auto app = make_item("NotesApp", "2.0", "v2.0", UpdateStatus::UpToDate);
+    app.release->body = "Catalog release notes body";
+    inv.apps = {app};
+    worker.queued.push_back(inv);
+    bool exit_req = false;
+    ctrl.step({}, exit_req);
+    assert(ctrl.view().rows.front().release_notes.empty());
+    ctrl.step({.a_held = true}, exit_req);
+    assert(ctrl.view().modal == ModalKind::ReleaseNotes);
+    assert(ctrl.view().modal_body == "Catalog release notes body");
+    assert(worker.notes_requests.empty());
+}
+
+void test_inventory_changed_focus_restores_all_filter() {
+    using namespace kaiupdater;
+    MockWorker worker;
+    UpdaterController ctrl(worker);
+    WorkerEvent inv;
+    inv.kind = WorkerEvent::Kind::InventoryLoaded;
+    inv.ok = true;
+    inv.apps = {
+        make_item("Alpha", "1.0", "v1.0", UpdateStatus::UpToDate),
+        make_item("Beta", "1.0", "v2.0", UpdateStatus::UpdateAvailable),
+        make_item("Gamma", "2.0", "v1.0", UpdateStatus::LocalNewer),
+    };
+    worker.queued.push_back(inv);
+    bool exit_req = false;
+    ctrl.step({}, exit_req);
+    ctrl.step({.r_held = true}, exit_req);
+    ctrl.step({}, exit_req);
+    assert(ctrl.view().active_filter == InventoryFilter::Updates);
+    assert(ctrl.view().rows.size() == 1);
+
+    WorkerEvent changed;
+    changed.kind = WorkerEvent::Kind::InventoryChanged;
+    changed.ok = true;
+    changed.apps = inv.apps;
+    changed.focus_index = 2;
+    worker.queued.push_back(changed);
+    ctrl.step({}, exit_req);
+    assert(ctrl.view().active_filter == InventoryFilter::All);
+    assert(ctrl.view().rows.size() == 3);
+    assert(ctrl.view().selected == 2);
+    assert(ctrl.view().modal == ModalKind::ConfirmAction);
+}
+
 void test_inplace_row_update_equivalence() {
     using namespace kaiupdater;
     const auto build_inventory = [] {
@@ -862,6 +915,8 @@ int main() {
     test_input_tracker_nav_repeater();
     test_input_tracker_touch_gestures();
     test_menu_action_dispatch();
+    test_release_notes_read_inventory_body_without_row_copy();
+    test_inventory_changed_focus_restores_all_filter();
     test_inplace_row_update_equivalence();
     test_controller_flow();
     test_recovery_block_and_unverified_disclosure();
