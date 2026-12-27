@@ -90,6 +90,10 @@ void AsyncWorker::request_cancel() {
 
 void AsyncWorker::poll_events(std::vector<WorkerEvent>& out_events) {
     std::lock_guard lock(mutex_);
+    if (out_events.empty()) {
+        out_events.swap(events_);
+        return;
+    }
     out_events.insert(out_events.end(), std::make_move_iterator(events_.begin()), std::make_move_iterator(events_.end()));
     events_.clear();
 }
