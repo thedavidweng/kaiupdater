@@ -9,20 +9,26 @@ import json
 from pathlib import Path
 import stat
 import struct
+import sys
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.request import Request
 import zipfile
+
+TESTS_DIR = Path(__file__).resolve().parent
+if str(TESTS_DIR) not in sys.path:
+    sys.path.insert(0, str(TESTS_DIR))
 
 from test_nro_inspect import synthetic_nro
 from tools.catalog.github_api import (
     API, ASSET_HOSTS, AllowedRedirects, Asset, GitHubClient, GitHubError, Release,
     Repository, decode_asset_id,
 )
+import tools.catalog.refresh as catalog_refresh
 from tools.catalog.refresh import (
-    Inspector, refresh,
+    CACHE_FLUSH_DIRTY_INTERVAL, Inspector, refresh,
 )
 
 NOW = datetime(2026, 11, 28, 21, 0, tzinfo=timezone.utc)
@@ -245,6 +251,51 @@ class RefreshTests(unittest.TestCase):
         self.assertEqual(first["release_tag"], third["release_tag"])
         self.assertEqual(third["asset"]["id"], 11)
         self.assertNotEqual(first["asset"]["sha256"], third["asset"]["sha256"])
+
+    def test_cache_writes_are_batched_and_clean_cache_is_not_rewritten(self):
+        count = CACHE_FLUSH_DIRTY_INTERVAL + 2
+        sources = {"schema_version": 1, "sources": []}
+        for index in range(count):
+            package_id = f"pkg-{index:03d}"
+            slug = f"Example/{package_id}"
+            sources["sources"].append({
+                "package_id": package_id,
+                "github_repo_id": 100 + index,
+                "repo_slug": slug,
+                "canonical_repo_url": f"https://github.com/{slug}",
+                "added_at": PUBLISHED,
+            })
+            asset = self.add_asset(f"{package_id}.nro", self.nro, asset_id=1000 + index)
+            self.client.repos[slug] = Repository(
+                100 + index, slug, f"https://github.com/{slug}", False, False,
+                [release(asset, release_id=2000 + index)],
+            )
+
+        cache_path = self.directory / "inspection-cache.json"
+        inspector = Inspector(self.client, Path("build-host/nro-inspect"), self.cache, self.directory, NOW,
+                              cache_path=cache_path)
+        real_write = catalog_refresh.write_json_atomic
+        write_sizes = []
+
+        def counting_write(path, obj):
+            write_sizes.append(len(obj.get("inspections", {})))
+            real_write(path, obj)
+
+        with patch.object(catalog_refresh, "write_json_atomic", counting_write):
+            with redirect_stderr(io.StringIO()):
+                result = refresh(sources, {"overrides": {}}, {}, inspector, workers=6)
+        self.assertEqual(len(result["packages"]), count)
+        self.assertEqual(write_sizes, [CACHE_FLUSH_DIRTY_INTERVAL, count])
+        self.assertEqual(len(json.loads(cache_path.read_text(encoding="utf-8"))["inspections"]), count)
+
+        cached_inspector = Inspector(self.client, Path("build-host/nro-inspect"), self.cache, self.directory, NOW,
+                                     cache_path=cache_path)
+        with patch.object(catalog_refresh, "write_json_atomic", counting_write):
+            write_sizes.clear()
+            with redirect_stderr(io.StringIO()):
+                cached = refresh(sources, {"overrides": {}}, {}, cached_inspector, workers=6)
+        self.assertEqual(len(cached["packages"]), count)
+        self.assertEqual(write_sizes, [])
 
     def test_digestless_revalidation_at_24_hours(self):
         self.client.repos[SLUG] = repo(release(replace(self.asset, digest=None)))

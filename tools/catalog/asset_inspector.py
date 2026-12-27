@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 import zipfile
 from pathlib import Path
+from typing import BinaryIO
 
 from tools.catalog.discovery_provider import (
     MAX_DOWNLOAD_BYTES,
@@ -17,6 +18,7 @@ from tools.catalog.discovery_provider import (
 from tools.catalog.eligibility import check_repo_and_asset_eligibility
 
 _DIRECT_ASSET_SUFFIXES = (".nro", ".zip")
+_ZIP_COPY_CHUNK_BYTES = 128 * 1024
 
 
 def _asset_eligible(asset: ReleaseAsset) -> bool:
@@ -81,14 +83,21 @@ def classify_zip_names(names: list[str]) -> str:
 
 def _inspect_asset(provider: RepoMetadataProvider, binary: Path, asset: ReleaseAsset) -> bool | str:
     with tempfile.TemporaryDirectory(prefix="kaiupdater-discover-") as directory:
-        dest = Path(directory) / "asset"
-        try:
-            provider.download(asset.download_url, dest, MAX_DOWNLOAD_BYTES)
-        except DiscoveryError as exc:
-            return str(exc)
-        target = dest
+        cached_path = getattr(provider, "cached_asset_path", None)
+        if callable(cached_path):
+            try:
+                source_path = cached_path(asset.download_url, MAX_DOWNLOAD_BYTES)
+            except DiscoveryError as exc:
+                return str(exc)
+        else:
+            source_path = Path(directory) / "asset"
+            try:
+                provider.download(asset.download_url, source_path, MAX_DOWNLOAD_BYTES)
+            except DiscoveryError as exc:
+                return str(exc)
+        target = source_path
         if asset.name.lower().endswith(".zip"):
-            extracted = _extract_single_nro(dest, Path(directory))
+            extracted = _extract_single_nro(source_path, Path(directory))
             if extracted is None:
                 return "zip is not a single-nro package"
             target = extracted
@@ -104,10 +113,21 @@ def _extract_single_nro(archive: Path, directory: Path) -> Path | None:
             member = next(name for name in names if name.lower().endswith(".nro"))
             destination = directory / "member.nro"
             with handle.open(member) as source, destination.open("wb") as output:
-                output.write(source.read())
+                if not _copy_zip_member_bounded(source, output):
+                    return None
             return destination
     except (zipfile.BadZipFile, OSError):
         return None
+
+
+def _copy_zip_member_bounded(source: BinaryIO, output: BinaryIO) -> bool:
+    size = 0
+    while chunk := source.read(_ZIP_COPY_CHUNK_BYTES):
+        size += len(chunk)
+        if size > MAX_DOWNLOAD_BYTES:
+            return False
+        output.write(chunk)
+    return True
 
 
 def _nro_is_switch2(binary: Path, path: Path) -> bool:

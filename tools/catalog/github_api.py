@@ -283,11 +283,14 @@ class GitHubClient:
         return repositories
 
     def _rest_page(self, url: str) -> dict:
-        page = self._request_json(url, cached=self.rest_cache.get(url))
-        if page["etag"]:
-            self.rest_cache[url] = page
-        else:
-            self.rest_cache.pop(url, None)
+        with self._lock:
+            cached = self.rest_cache.get(url)
+        page = self._request_json(url, cached=cached)
+        with self._lock:
+            if page["etag"]:
+                self.rest_cache[url] = page
+            else:
+                self.rest_cache.pop(url, None)
         return page
 
     def _rest_repository(self, slug: str) -> Repository:

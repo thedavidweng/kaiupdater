@@ -9,6 +9,7 @@ github_repo_id and never merges its own proposals.
 from __future__ import annotations
 
 import argparse
+import copy
 import json
 import sys
 import urllib.error
@@ -127,10 +128,10 @@ def reconcile_pr_state(
         base_map = dict(base_overrides.get(section) or {})
         main_map = dict(main_overrides.get(section) or {})
         pr_map = dict(pr_overrides.get(section) or {})
-        out_map = {key: json.loads(json.dumps(val)) for key, val in main_map.items()}
+        out_map = {key: copy.deepcopy(val) for key, val in main_map.items()}
         for key, pr_val in pr_map.items():
             if pr_val != base_map.get(key) and main_map.get(key) == base_map.get(key):
-                out_map[key] = json.loads(json.dumps(pr_val))
+                out_map[key] = copy.deepcopy(pr_val)
         for key in base_map:
             if key not in pr_map and key in out_map and main_map.get(key) == base_map.get(key):
                 del out_map[key]
@@ -283,6 +284,9 @@ def discover(
     }
 
     feed_entries = parse_feed_markdown(markdown)
+    readonly_known_ids = frozenset(known_ids)
+    readonly_known_slugs = frozenset(known_slugs)
+    readonly_taken_ids = frozenset(taken_ids)
 
     def consider_one(feed: FeedEntry) -> _FeedAssessment:
         return _consider_feed(
@@ -290,9 +294,9 @@ def discover(
             provider,
             nro_inspect_bin,
             blocked,
-            known_ids,
-            known_slugs,
-            taken_ids,
+            readonly_known_ids,
+            readonly_known_slugs,
+            readonly_taken_ids,
             stamp,
         )
 
@@ -431,9 +435,9 @@ def _consider_feed(
     provider: RepoMetadataProvider,
     nro_inspect_bin: Path | None,
     blocked: dict[str, str],
-    known_ids: set[int],
-    known_slugs: set[str],
-    taken_ids: set[str],
+    known_ids: frozenset[int],
+    known_slugs: frozenset[str],
+    taken_ids: frozenset[str],
     stamp: str,
 ) -> _FeedAssessment:
     report = DiscoveryReport()
@@ -520,7 +524,7 @@ def _consider_feed(
             )
             return assessment
 
-    package_id = package_id_for(feed.name, feed.ref.repo, set(taken_ids))
+    package_id = package_id_for(feed.name, feed.ref.repo, taken_ids)
     canonical = normalize_github_url(metadata.html_url)
     assessment.addition = {
         "package_id": package_id,
