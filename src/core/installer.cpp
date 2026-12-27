@@ -74,6 +74,74 @@ bool file_matches_sha256(const std::filesystem::path& path, const std::string& e
     return sha256_file(path, actual, err) && actual == expected_hex;
 }
 
+enum class TargetClass { Absent, Staged, Original, Conflict };
+
+TargetClass classify_target(const std::filesystem::path& target_abs,
+                            const std::filesystem::path& sdmc_root,
+                            const TransactionJournal& journal) {
+    if (!has_safe_sdmc_path(target_abs, sdmc_root)) return TargetClass::Conflict;
+    std::error_code probe_ec;
+    if (!std::filesystem::exists(target_abs, probe_ec)) {
+        return probe_ec ? TargetClass::Conflict : TargetClass::Absent;
+    }
+    std::string actual_hash;
+    std::string hash_err;
+    if (!sha256_file(target_abs, actual_hash, hash_err)) {
+        return TargetClass::Conflict;
+    }
+    if (actual_hash == journal.staged_sha256) {
+        return TargetClass::Staged;
+    }
+    if (journal.original_existed && actual_hash == journal.original_sha256) {
+        return TargetClass::Original;
+    }
+    return TargetClass::Conflict;
+}
+
+bool restore_original_target(const TransactionJournal& journal,
+                             const std::filesystem::path& target_abs,
+                             const std::filesystem::path& backup_abs,
+                             TargetClass klass,
+                             std::string& out_error) {
+    if (klass == TargetClass::Conflict) {
+        out_error = "Recovery conflict: " + journal.canonical_target_rel +
+                    " matches neither the original nor the staged binary";
+        return false;
+    }
+    if (klass == TargetClass::Original) {
+        return true;
+    }
+    if (!journal.original_existed) {
+        if (klass == TargetClass::Staged) {
+            std::error_code remove_ec;
+            std::filesystem::remove(target_abs, remove_ec);
+            std::error_code probe_ec;
+            const bool still_exists = std::filesystem::exists(target_abs, probe_ec);
+            if (remove_ec || probe_ec || still_exists) {
+                out_error = "Failed removing partial target";
+                return false;
+            }
+        }
+        return true;
+    }
+    if (!file_matches_sha256(backup_abs, journal.original_sha256)) {
+        out_error = "Original backup missing or checksum mismatch during recovery";
+        return false;
+    }
+    if (klass == TargetClass::Staged || klass == TargetClass::Absent) {
+        std::string mv_err;
+        if (!move_file_safe(backup_abs, target_abs, mv_err, klass == TargetClass::Staged)) {
+            out_error = "Failed restoring backup during recovery: " + mv_err;
+            return false;
+        }
+    }
+    if (!file_matches_sha256(target_abs, journal.original_sha256)) {
+        out_error = "Restored target checksum verification failed during recovery";
+        return false;
+    }
+    return true;
+}
+
 bool persist_state_record(const TransactionJournal& j,
                           const std::filesystem::path& sdmc_root,
                           InstallStateStore* state,
@@ -266,56 +334,6 @@ RecoveryOutcome TransactionInstaller::recover_pending_transactions(InstallStateS
     const std::filesystem::path backup_abs =
         j.original_existed ? resolve_sdmc_path(j.backup_rel, sdmc_root_) : std::filesystem::path{};
 
-    enum class TargetClass { Absent, Staged, Original, Conflict };
-    const auto classify_target = [&]() -> TargetClass {
-        if (!has_safe_sdmc_path(target_abs, sdmc_root_)) return TargetClass::Conflict;
-        std::error_code probe_ec;
-        if (!std::filesystem::exists(target_abs, probe_ec)) {
-            return probe_ec ? TargetClass::Conflict : TargetClass::Absent;
-        }
-        std::string actual_hash;
-        std::string hash_err;
-        if (!sha256_file(target_abs, actual_hash, hash_err)) {
-            return TargetClass::Conflict;
-        }
-        if (actual_hash == j.staged_sha256) {
-            return TargetClass::Staged;
-        }
-        if (j.original_existed && actual_hash == j.original_sha256) {
-            return TargetClass::Original;
-        }
-        return TargetClass::Conflict;
-    };
-
-    auto restore_original = [&]() -> bool {
-        const TargetClass klass = classify_target();
-        if (klass == TargetClass::Conflict) {
-            out.error = "Recovery conflict: " + j.canonical_target_rel +
-                        " matches neither the original nor the staged binary";
-            return false;
-        }
-        if (klass == TargetClass::Original || !j.original_existed) {
-            return true;
-        }
-        if (!file_matches_sha256(backup_abs, j.original_sha256)) {
-            out.error = "Original backup missing or checksum mismatch during recovery";
-            return false;
-        }
-        // Only replace a target that is absent or is the staged bytes we wrote.
-        if (klass == TargetClass::Staged || klass == TargetClass::Absent) {
-            std::string mv_err;
-            if (!move_file_safe(backup_abs, target_abs, mv_err, klass == TargetClass::Staged)) {
-                out.error = "Failed restoring backup during recovery: " + mv_err;
-                return false;
-            }
-        }
-        if (!file_matches_sha256(target_abs, j.original_sha256)) {
-            out.error = "Restored target checksum verification failed during recovery";
-            return false;
-        }
-        return true;
-    };
-
     auto cleanup_recovered = [&]() -> bool {
         if (!remove_transaction_artifact(backup_abs, "backup", out.error)) {
             return false;
@@ -337,7 +355,7 @@ RecoveryOutcome TransactionInstaller::recover_pending_transactions(InstallStateS
         }
     };
 
-    const TargetClass klass = classify_target();
+    const TargetClass klass = classify_target(target_abs, sdmc_root_, j);
     if (klass == TargetClass::Conflict) {
         out.status = RecoveryStatus::Failed;
         out.recovery_required = true;
@@ -372,7 +390,7 @@ RecoveryOutcome TransactionInstaller::recover_pending_transactions(InstallStateS
         }
         out.summary = "Finalized promoted transaction for " + j.canonical_target_rel;
     } else {
-        if (!restore_original()) {
+        if (!restore_original_target(j, target_abs, backup_abs, klass, out.error)) {
             out.status = RecoveryStatus::Failed;
             out.recovery_required = true;
             return out;
@@ -430,6 +448,11 @@ struct TransactionContext {
           sdmc_root(sdmc_root_), self_nro_rel_path(self_nro_rel_path_),
           storage_query(storage_query_), tx_counter(tx_counter_), install_plan(install_plan_) {}
 
+    bool preflight_and_resolve_checksum();
+    bool allocate_transaction_paths();
+    bool stage_and_verify_payload();
+    bool commit_staged_transaction();
+
     InstallResult res;
     bool single_nro_zip = false;
     ZipInstallHints zip_hints;
@@ -452,15 +475,15 @@ struct TransactionContext {
     TransactionJournal j;
 };
 
-bool preflight_and_resolve_checksum(TransactionContext& ctx) {
-    InstallResult& res = ctx.res;
-    const ManagedAppStatus& app = ctx.app;
-    GitHubClient& gh = ctx.gh;
-    const AppConfig& config = ctx.config;
-    const std::atomic<bool>* cancel_flag = ctx.cancel_flag;
+bool TransactionContext::preflight_and_resolve_checksum() {
+    InstallResult& res = this->res;
+    const ManagedAppStatus& app = this->app;
+    GitHubClient& gh = this->gh;
+    const AppConfig& config = this->config;
+    const std::atomic<bool>* cancel_flag = this->cancel_flag;
 
 
-    if (ctx.installer.has_unresolved_journal()) {
+    if (this->installer.has_unresolved_journal()) {
         res.recovery_required = true;
         res.error = "Unresolved transaction journal present; recovery required before installing";
         return false;
@@ -468,12 +491,12 @@ bool preflight_and_resolve_checksum(TransactionContext& ctx) {
 
     const auto& rel = app.local.entry.canonical_target_rel;
     const auto normalized = normalize_sdmc_relative_path(rel);
-    if (!normalized || *normalized != rel || !is_authorized_v1_nro_target(rel, ctx.self_nro_rel_path) ||
+    if (!normalized || *normalized != rel || !is_authorized_v1_nro_target(rel, this->self_nro_rel_path) ||
         !is_eligible_component(rel) || !is_eligible_repo(app.local.entry.repo)) {
         res.error = "Refused unauthorized or protected destination: " + app.local.entry.canonical_target_rel;
         return false;
     }
-    const InstallPlan& plan = ctx.install_plan;
+    const InstallPlan& plan = this->install_plan;
     const bool single_nro_zip = app.local.entry.type == PackageType::Zip ||
                                 plan.package_type == PackageType::Zip ||
                                 plan.is_single_nro_zip;
@@ -526,7 +549,7 @@ bool preflight_and_resolve_checksum(TransactionContext& ctx) {
     // Pre-download SD free-space check (staging + backup + margin).
     std::uint64_t free_bytes = 0;
     std::string sp_err;
-    if (!ctx.storage_query(ctx.sdmc_root, free_bytes, sp_err)) {
+    if (!this->storage_query(this->sdmc_root, free_bytes, sp_err)) {
         res.error = sp_err;
         return false;
     }
@@ -543,21 +566,21 @@ bool preflight_and_resolve_checksum(TransactionContext& ctx) {
     }
 
 
-    ctx.single_nro_zip = single_nro_zip;
-    ctx.zip_hints = zip_hints;
-    ctx.expected_sha256 = expected_sha256;
-    ctx.free_bytes = free_bytes;
-    ctx.sp_err = sp_err;
+    this->single_nro_zip = single_nro_zip;
+    this->zip_hints = std::move(zip_hints);
+    this->expected_sha256 = std::move(expected_sha256);
+    this->free_bytes = free_bytes;
+    this->sp_err = std::move(sp_err);
     return true;
 }
 
-bool allocate_transaction_paths(TransactionContext& ctx) {
-    InstallResult& res = ctx.res;
-    const ManagedAppStatus& app = ctx.app;
-    const std::uint64_t now_epoch = ctx.now_epoch;
-    const bool single_nro_zip = ctx.single_nro_zip;
+bool TransactionContext::allocate_transaction_paths() {
+    InstallResult& res = this->res;
+    const ManagedAppStatus& app = this->app;
+    const std::uint64_t now_epoch = this->now_epoch;
+    const bool single_nro_zip = this->single_nro_zip;
 
-    const std::uint64_t seq = ctx.tx_counter.fetch_add(1, std::memory_order_relaxed) + 1;
+    const std::uint64_t seq = this->tx_counter.fetch_add(1, std::memory_order_relaxed) + 1;
     std::uint64_t nonce = 0;
     if (const char* fixed_nonce = std::getenv("KAIUPDATER_TEST_TX_NONCE")) {
         nonce = std::strtoull(fixed_nonce, nullptr, 10);
@@ -582,8 +605,8 @@ bool allocate_transaction_paths(TransactionContext& ctx) {
             now_epoch, seq, pid, nonce, attempt);
         const std::string stage_rel = transaction_stage_rel(candidate);
         const std::string back_rel = transaction_backup_rel(candidate);
-        if (artifact_blocked(resolve_sdmc_path(stage_rel, ctx.sdmc_root)) ||
-            artifact_blocked(resolve_sdmc_path(back_rel, ctx.sdmc_root))) {
+        if (artifact_blocked(resolve_sdmc_path(stage_rel, this->sdmc_root)) ||
+            artifact_blocked(resolve_sdmc_path(back_rel, this->sdmc_root))) {
             continue;
         }
         tx_id = candidate;
@@ -597,53 +620,53 @@ bool allocate_transaction_paths(TransactionContext& ctx) {
         return false;
     }
 
-    const std::filesystem::path payload_abs = resolve_sdmc_path(staged_rel, ctx.sdmc_root);
+    const std::filesystem::path payload_abs = resolve_sdmc_path(staged_rel, this->sdmc_root);
     const std::filesystem::path download_abs = single_nro_zip
         ? std::filesystem::path(payload_abs.string() + ".zip")
         : payload_abs;
     const std::filesystem::path staged_abs = payload_abs;
-    const std::filesystem::path backup_abs = resolve_sdmc_path(backup_rel, ctx.sdmc_root);
+    const std::filesystem::path backup_abs = resolve_sdmc_path(backup_rel, this->sdmc_root);
     const std::filesystem::path target_abs =
-        resolve_sdmc_path(app.local.entry.canonical_target_rel, ctx.sdmc_root);
-    const std::filesystem::path jpath = ctx.installer.journal_path();
+        resolve_sdmc_path(app.local.entry.canonical_target_rel, this->sdmc_root);
+    const std::filesystem::path jpath = this->installer.journal_path();
 
 
-    ctx.tx_id = tx_id;
-    ctx.staged_rel = staged_rel;
-    ctx.backup_rel = backup_rel;
-    ctx.payload_abs = payload_abs;
-    ctx.download_abs = download_abs;
-    ctx.staged_abs = staged_abs;
-    ctx.backup_abs = backup_abs;
-    ctx.target_abs = target_abs;
-    ctx.jpath = jpath;
+    this->tx_id = std::move(tx_id);
+    this->staged_rel = std::move(staged_rel);
+    this->backup_rel = std::move(backup_rel);
+    this->payload_abs = std::move(payload_abs);
+    this->download_abs = std::move(download_abs);
+    this->staged_abs = std::move(staged_abs);
+    this->backup_abs = std::move(backup_abs);
+    this->target_abs = std::move(target_abs);
+    this->jpath = std::move(jpath);
     return true;
 }
 
-bool stage_and_verify_payload(TransactionContext& ctx) {
-    InstallResult& res = ctx.res;
-    const ManagedAppStatus& app = ctx.app;
-    GitHubClient& gh = ctx.gh;
-    const AppConfig& config = ctx.config;
-    DownloadProgressFn& progress_cb = ctx.progress_cb;
-    const std::atomic<bool>* cancel_flag = ctx.cancel_flag;
-    const std::uint64_t now_epoch = ctx.now_epoch;
-    const bool single_nro_zip = ctx.single_nro_zip;
-    const ZipInstallHints& zip_hints = ctx.zip_hints;
-    const std::string& expected_sha256 = ctx.expected_sha256;
+bool TransactionContext::stage_and_verify_payload() {
+    InstallResult& res = this->res;
+    const ManagedAppStatus& app = this->app;
+    GitHubClient& gh = this->gh;
+    const AppConfig& config = this->config;
+    DownloadProgressFn& progress_cb = this->progress_cb;
+    const std::atomic<bool>* cancel_flag = this->cancel_flag;
+    const std::uint64_t now_epoch = this->now_epoch;
+    const bool single_nro_zip = this->single_nro_zip;
+    const ZipInstallHints& zip_hints = this->zip_hints;
+    const std::string& expected_sha256 = this->expected_sha256;
     const ReleaseAsset& asset = *app.selected_asset;
-    const std::filesystem::path& download_abs = ctx.download_abs;
-    const std::filesystem::path& staged_abs = ctx.staged_abs;
-    const std::filesystem::path& target_abs = ctx.target_abs;
-    const std::filesystem::path& jpath = ctx.jpath;
-    const std::string& tx_id = ctx.tx_id;
-    const std::string& staged_rel = ctx.staged_rel;
-    const std::string& backup_rel = ctx.backup_rel;
-    std::uint64_t free_bytes = ctx.free_bytes;
-    std::string sp_err = ctx.sp_err;
+    const std::filesystem::path& download_abs = this->download_abs;
+    const std::filesystem::path& staged_abs = this->staged_abs;
+    const std::filesystem::path& target_abs = this->target_abs;
+    const std::filesystem::path& jpath = this->jpath;
+    const std::string& tx_id = this->tx_id;
+    const std::string& staged_rel = this->staged_rel;
+    const std::string& backup_rel = this->backup_rel;
+    std::uint64_t free_bytes = this->free_bytes;
+    std::string sp_err = this->sp_err;
 
     std::error_code ec;
-    std::filesystem::create_directories(ctx.installer.tmp_dir(), ec);
+    std::filesystem::create_directories(this->installer.tmp_dir(), ec);
 
     std::string dl_err;
     if (!gh.download_asset(asset.download_url, config, download_abs, asset.size,
@@ -694,7 +717,7 @@ bool stage_and_verify_payload(TransactionContext& ctx) {
                 "\nExpected NRO SHA-256: " + zip_hints.extracted_sha256 +
                 "\nError: " + extract_err + "\n";
             std::string report_error;
-            if (has_safe_sdmc_path(report_path, ctx.sdmc_root) && write_file_atomic(report_path, report, report_error)) {
+            if (has_safe_sdmc_path(report_path, this->sdmc_root) && write_file_atomic(report_path, report, report_error)) {
                 res.error += "\nReport: config/kaiupdater/last-install-error.log";
             }
             return false;
@@ -728,7 +751,7 @@ bool stage_and_verify_payload(TransactionContext& ctx) {
     bool orig_exists = false;
     std::string orig_sha256;
     std::string val_err;
-    if (!has_safe_sdmc_path(target_abs, ctx.sdmc_root)) {
+    if (!has_safe_sdmc_path(target_abs, this->sdmc_root)) {
         std::filesystem::remove(staged_abs, ec);
         res.error = "Destination contains a symbolic link or is inaccessible";
         return false;
@@ -740,7 +763,7 @@ bool stage_and_verify_payload(TransactionContext& ctx) {
     }
 
     const std::uint64_t staged_sz = std::filesystem::file_size(staged_abs, ec);
-    if (ec || !ctx.storage_query(ctx.sdmc_root, free_bytes, sp_err) ||
+    if (ec || !this->storage_query(this->sdmc_root, free_bytes, sp_err) ||
         free_bytes < staged_sz + kStorageMarginBytes) {
         std::filesystem::remove(staged_abs, ec);
         res.error = sp_err.empty() ? "Insufficient SD free space to commit transaction" : sp_err;
@@ -769,13 +792,13 @@ bool stage_and_verify_payload(TransactionContext& ctx) {
     j.installed_at = now_epoch;
 
 
-    ctx.free_bytes = free_bytes;
-    ctx.sp_err = sp_err;
-    ctx.downloaded_sha256 = downloaded_sha256;
-    ctx.actual_sha256 = actual_sha256;
-    ctx.orig_exists = orig_exists;
-    ctx.orig_sha256 = orig_sha256;
-    ctx.j = j;
+    this->free_bytes = free_bytes;
+    this->sp_err = std::move(sp_err);
+    this->downloaded_sha256 = std::move(downloaded_sha256);
+    this->actual_sha256 = std::move(actual_sha256);
+    this->orig_exists = orig_exists;
+    this->orig_sha256 = std::move(orig_sha256);
+    this->j = std::move(j);
     return true;
 }
 
@@ -806,20 +829,20 @@ JournalAdvanceResult advance_journal_phase(TransactionJournal& journal,
     return JournalAdvanceResult::Advanced;
 }
 
-bool commit_staged_transaction(TransactionContext& ctx) {
-    InstallResult& res = ctx.res;
-    InstallStateStore& state = ctx.state;
-    const std::filesystem::path& state_path = ctx.state_path;
-    const InstallFaultPoint fault = ctx.fault;
-    const FsFaultHook& fs_fault_hook = ctx.fs_fault_hook;
-    const std::filesystem::path& staged_abs = ctx.staged_abs;
-    const std::filesystem::path& backup_abs = ctx.backup_abs;
-    const std::filesystem::path& target_abs = ctx.target_abs;
-    const std::filesystem::path& jpath = ctx.jpath;
-    const std::string& actual_sha256 = ctx.actual_sha256;
-    const bool orig_exists = ctx.orig_exists;
-    const std::string& orig_sha256 = ctx.orig_sha256;
-    TransactionJournal& j = ctx.j;
+bool TransactionContext::commit_staged_transaction() {
+    InstallResult& res = this->res;
+    InstallStateStore& state = this->state;
+    const std::filesystem::path& state_path = this->state_path;
+    const InstallFaultPoint fault = this->fault;
+    const FsFaultHook& fs_fault_hook = this->fs_fault_hook;
+    const std::filesystem::path& staged_abs = this->staged_abs;
+    const std::filesystem::path& backup_abs = this->backup_abs;
+    const std::filesystem::path& target_abs = this->target_abs;
+    const std::filesystem::path& jpath = this->jpath;
+    const std::string& actual_sha256 = this->actual_sha256;
+    const bool orig_exists = this->orig_exists;
+    const std::string& orig_sha256 = this->orig_sha256;
+    TransactionJournal& j = this->j;
     std::error_code ec;
 
     auto rollback_verified = [&](const std::string& why) -> bool {
@@ -828,54 +851,10 @@ bool commit_staged_transaction(TransactionContext& ctx) {
             res.recovery_required = true;
             res.error = why + " (" + detail + ")";
         };
-        std::error_code probe_ec;
-        const bool target_exists = std::filesystem::exists(target_abs, probe_ec);
-        if (probe_ec) {
-            refuse("failed probing target during rollback: " + probe_ec.message());
-            return false;
-        }
-        bool target_is_original = false;
-        bool target_is_staged = false;
-        if (target_exists) {
-            std::string target_hash;
-            std::string hash_err;
-            if (!sha256_file(target_abs, target_hash, hash_err)) {
-                refuse("failed hashing target during rollback: " + hash_err);
-                return false;
-            }
-            target_is_original = target_hash == orig_sha256;
-            target_is_staged = target_hash == actual_sha256;
-        }
-        if (!orig_exists) {
-            if (target_exists && target_is_staged) {
-                std::filesystem::remove(target_abs, probe_ec);
-                if (probe_ec || std::filesystem::exists(target_abs)) {
-                    refuse("failed removing partial target");
-                    return false;
-                }
-            } else if (target_exists) {
-                refuse("rollback refused: unexpected target contents");
-                return false;
-            }
-            res.rollback = RollbackOutcome::Succeeded;
-            return true;
-        }
-        if (target_exists && !target_is_original && !target_is_staged) {
-            refuse("rollback refused: target matches neither original nor staged binary");
-            return false;
-        }
-        if (target_is_original) {
-            res.rollback = RollbackOutcome::Succeeded;
-            return true;
-        }
-        if (!file_matches_sha256(backup_abs, orig_sha256)) {
-            refuse("rollback refused: backup checksum mismatch");
-            return false;
-        }
-        std::string rb_err;
-        if (!move_file_safe(backup_abs, target_abs, rb_err, true) ||
-            !file_matches_sha256(target_abs, orig_sha256)) {
-            refuse(rb_err.empty() ? "rollback target checksum mismatch" : rb_err);
+        const TargetClass klass = classify_target(target_abs, this->sdmc_root, j);
+        std::string restore_err;
+        if (!restore_original_target(j, target_abs, backup_abs, klass, restore_err)) {
+            refuse(restore_err);
             return false;
         }
         res.rollback = RollbackOutcome::Succeeded;
@@ -936,7 +915,7 @@ bool commit_staged_transaction(TransactionContext& ctx) {
 
     std::string pred_err;
     const auto promoting_advance = advance_journal_phase(
-        j, JournalPhase::Promoting, jpath, ctx.self_nro_rel_path, fs_fault_hook, j_err, pred_err);
+        j, JournalPhase::Promoting, jpath, this->self_nro_rel_path, fs_fault_hook, j_err, pred_err);
     if (promoting_advance == JournalAdvanceResult::PredecessorRemaining) {
         res.recovery_required = true;
         res.error = "Promoting journal committed but predecessor remains: " + pred_err;
@@ -986,7 +965,7 @@ bool commit_staged_transaction(TransactionContext& ctx) {
     }
 
     const auto promoted_advance = advance_journal_phase(
-        j, JournalPhase::Promoted, jpath, ctx.self_nro_rel_path, fs_fault_hook, j_err, pred_err);
+        j, JournalPhase::Promoted, jpath, this->self_nro_rel_path, fs_fault_hook, j_err, pred_err);
     if (promoted_advance != JournalAdvanceResult::Advanced) {
         res.recovery_required = true;
         res.error = promoted_advance == JournalAdvanceResult::PredecessorRemaining
@@ -1002,7 +981,7 @@ bool commit_staged_transaction(TransactionContext& ctx) {
     }
 
     std::string state_err;
-    if (!persist_state_record(j, ctx.sdmc_root, &state, &state_path, state_err)) {
+    if (!persist_state_record(j, this->sdmc_root, &state, &state_path, state_err)) {
         // Preserve backup and Promoted journal so startup recovery can commit state.json or restore.
         res.recovery_required = true;
         res.error = "State persistence failed (backup and journal preserved): " + state_err;
@@ -1016,7 +995,7 @@ bool commit_staged_transaction(TransactionContext& ctx) {
     }
 
     const auto committed_advance = advance_journal_phase(
-        j, JournalPhase::Committed, jpath, ctx.self_nro_rel_path, fs_fault_hook, j_err, pred_err);
+        j, JournalPhase::Committed, jpath, this->self_nro_rel_path, fs_fault_hook, j_err, pred_err);
     if (committed_advance != JournalAdvanceResult::Advanced) {
         res.recovery_required = true;
         res.error = committed_advance == JournalAdvanceResult::PredecessorRemaining
@@ -1082,16 +1061,16 @@ InstallResult TransactionInstaller::install_nro(const ManagedAppStatus& app,
     TransactionContext ctx(*this, app, gh, config, state, state_path, std::move(progress_cb),
                            cancel_flag, now_epoch, fault, fs_fault_hook, sdmc_root_,
                            self_nro_rel_path_, storage_query_, tx_counter_, install_plan_);
-    if (!preflight_and_resolve_checksum(ctx)) {
+    if (!ctx.preflight_and_resolve_checksum()) {
         return ctx.res;
     }
-    if (!allocate_transaction_paths(ctx)) {
+    if (!ctx.allocate_transaction_paths()) {
         return ctx.res;
     }
-    if (!stage_and_verify_payload(ctx)) {
+    if (!ctx.stage_and_verify_payload()) {
         return ctx.res;
     }
-    commit_staged_transaction(ctx);
+    ctx.commit_staged_transaction();
     return ctx.res;
 }
 
