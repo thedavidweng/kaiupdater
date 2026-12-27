@@ -108,7 +108,9 @@ bool restore_original_target(const TransactionJournal& journal,
                     " matches neither the original nor the staged binary";
         return false;
     }
-    if (klass == TargetClass::Original) {
+    if (klass == TargetClass::Original ||
+        (klass == TargetClass::Staged && journal.original_existed &&
+         journal.original_sha256 == journal.staged_sha256)) {
         return true;
     }
     if (!journal.original_existed) {
