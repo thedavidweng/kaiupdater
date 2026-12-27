@@ -2,9 +2,282 @@
 
 #include <algorithm>
 #include <ctime>
+#include <unordered_set>
 #include <utility>
 
+#include "kaiupdater/json_helpers.hpp"
+
 namespace kaiupdater {
+
+class SourceInventoryService::CaseFoldCache {
+public:
+    bool allow_case_fold(const std::filesystem::path& sdmc_root, std::string_view canonical_rel) {
+        const std::string memo_key = to_lower_ascii(canonical_rel);
+        if (const auto it = fold_memo_.find(memo_key); it != fold_memo_.end()) return it->second;
+        const bool allow = count_matches(sdmc_root, canonical_rel) <= 1;
+        fold_memo_.emplace(memo_key, allow);
+        return allow;
+    }
+
+private:
+    struct DirEntry {
+        std::string name;
+        bool is_dir = false;
+        bool is_regular = false;
+    };
+
+    const std::vector<DirEntry>& directory_entries(const std::filesystem::path& dir) {
+        const auto key = dir.lexically_normal().string();
+        if (const auto it = directories_.find(key); it != directories_.end()) return it->second;
+        auto& out = directories_.try_emplace(key).first->second;
+        std::error_code ec;
+        const auto dir_status = std::filesystem::symlink_status(dir, ec);
+        if (ec || !std::filesystem::is_directory(dir_status)) return out;
+        for (std::filesystem::directory_iterator it_dir(dir, ec), end; !ec && it_dir != end; it_dir.increment(ec)) {
+            std::error_code entry_ec;
+            const auto st = it_dir->symlink_status(entry_ec);
+            if (entry_ec || std::filesystem::is_symlink(st)) continue;
+            out.push_back({it_dir->path().filename().string(),
+                           std::filesystem::is_directory(st), std::filesystem::is_regular_file(st)});
+        }
+        return out;
+    }
+
+    std::size_t count_matches(const std::filesystem::path& sdmc_root, std::string_view canonical_rel) {
+        const auto norm = normalize_sdmc_relative_path(canonical_rel);
+        if (!norm || norm->empty()) return 0;
+        std::vector<std::string_view> segs;
+        std::size_t pos = 0;
+        while (pos <= norm->size()) {
+            const std::size_t slash = norm->find('/', pos);
+            const auto seg = slash == std::string_view::npos
+                ? std::string_view(*norm).substr(pos)
+                : std::string_view(*norm).substr(pos, slash - pos);
+            if (!seg.empty()) segs.push_back(seg);
+            if (slash == std::string_view::npos) break;
+            pos = slash + 1;
+        }
+        if (segs.empty()) return 0;
+
+        std::size_t count = 0;
+        const auto walk = [&](const auto& self, const std::filesystem::path& dir, std::size_t depth) -> void {
+            for (const auto& entry : directory_entries(dir)) {
+                if (!equal_ignore_ascii_case(entry.name, segs[depth])) continue;
+                if (depth + 1 == segs.size()) {
+                    if (entry.is_regular) ++count;
+                } else if (entry.is_dir) {
+                    self(self, dir / entry.name, depth + 1);
+                }
+            }
+        };
+        walk(walk, sdmc_root, 0);
+        return count;
+    }
+
+    std::unordered_map<std::string, std::vector<DirEntry>> directories_;
+    std::unordered_map<std::string, bool> fold_memo_;
+};
+
+class SourceInventoryService::InventoryLookupIndex {
+public:
+    InventoryLookupIndex(const SourceBindingStore& bindings, const CustomRepoStore& custom_repos) {
+        bindings_exact_.reserve(bindings.entries.size());
+        bindings_lower_.reserve(bindings.entries.size());
+        for (const auto& [key, binding] : bindings.entries) {
+            bindings_exact_.emplace(key, &binding);
+            bindings_lower_[to_lower_ascii(key)].push_back({&key, &binding});
+        }
+        unbound_ = build_target_index(bindings.unbound_targets);
+        manual_ = build_target_index(bindings.manual_update_targets);
+        rebuild_custom(custom_repos);
+    }
+
+    const SourceBinding* find_binding(const std::string& rel, bool allow_case_fold) const {
+        if (const auto it = bindings_exact_.find(rel); it != bindings_exact_.end()) return it->second;
+        if (!allow_case_fold) return nullptr;
+        const auto rows = bindings_lower_.find(to_lower_ascii(rel));
+        if (rows == bindings_lower_.end() || rows->second.size() != 1) return nullptr;
+        return rows->second.front().value;
+    }
+
+    bool target_in_unbound(const std::string& rel, bool allow_case_fold) const {
+        return target_in(unbound_, rel, allow_case_fold);
+    }
+
+    bool target_in_manual(const std::string& rel, bool allow_case_fold) const {
+        return target_in(manual_, rel, allow_case_fold);
+    }
+
+    const CustomRepoEntry* find_custom(const std::string& rel, std::string_view repo_slug,
+                                       bool allow_case_fold) const {
+        if (const auto exact = custom_exact_.find(custom_exact_key(rel, repo_slug));
+            exact != custom_exact_.end()) {
+            return exact->second;
+        }
+        const auto rows = custom_lower_.find(to_lower_ascii(rel));
+        if (rows == custom_lower_.end()) return nullptr;
+        const CustomRepoEntry* match = nullptr;
+        for (const auto& row : rows->second) {
+            const bool target_match = row.key->first == rel ||
+                (allow_case_fold && equal_ignore_ascii_case(row.key->first, rel));
+            if (!target_match || !equal_ignore_ascii_case(row.key->second, repo_slug)) continue;
+            if (match != nullptr) return nullptr;
+            match = row.value;
+        }
+        return match;
+    }
+
+    bool has_custom_target(const std::string& rel, bool allow_case_fold) const {
+        const auto rows = custom_lower_.find(to_lower_ascii(rel));
+        if (rows == custom_lower_.end()) return false;
+        if (allow_case_fold) return !rows->second.empty();
+        return std::ranges::any_of(rows->second, [&](const auto& row) { return row.key->first == rel; });
+    }
+
+    bool has_custom_case_variant(const std::string& rel) const {
+        const auto rows = custom_lower_.find(to_lower_ascii(rel));
+        return rows != custom_lower_.end() &&
+            std::ranges::any_of(rows->second, [&](const auto& row) { return row.key->first != rel; });
+    }
+
+    void rebuild_custom(const CustomRepoStore& custom_repos) {
+        custom_exact_.clear();
+        custom_lower_.clear();
+        custom_exact_.reserve(custom_repos.entries.size());
+        custom_lower_.reserve(custom_repos.entries.size());
+        for (const auto& [key, entry] : custom_repos.entries) {
+            custom_exact_.emplace(custom_exact_key(key.first, key.second), &entry);
+            custom_lower_[to_lower_ascii(key.first)].push_back({&key, &entry});
+        }
+    }
+
+    void erase_unbound_target(std::set<std::string>& targets, const std::string& rel, bool allow_case_fold) {
+        erase_target(targets, unbound_, rel, allow_case_fold);
+    }
+
+    void canonicalize_manual_target(std::set<std::string>& targets, const std::string& rel) {
+        if (!target_in(manual_, rel, true)) return;
+        for (const auto& key : matching_target_keys(manual_, rel, true)) erase_target_key(targets, manual_, key);
+        insert_target_key(targets, manual_, rel);
+    }
+
+    void erase_binding_case_variants(SourceBindingStore& bindings, const std::string& rel) {
+        const auto rows = bindings_lower_.find(to_lower_ascii(rel));
+        if (rows == bindings_lower_.end()) return;
+        std::vector<std::string> keys;
+        for (const auto& row : rows->second) {
+            if (*row.key != rel) keys.push_back(*row.key);
+        }
+        for (const auto& key : keys) erase_binding_key(bindings, key);
+    }
+
+    void upsert_binding(SourceBindingStore& bindings, const std::string& rel, const SourceBinding& binding) {
+        auto [it, inserted] = bindings.entries.insert_or_assign(rel, binding);
+        if (!inserted) {
+            bindings_exact_[rel] = &it->second;
+            auto& rows = bindings_lower_[to_lower_ascii(rel)];
+            if (std::ranges::none_of(rows, [&](const auto& row) { return *row.key == rel; })) {
+                rows.push_back({&it->first, &it->second});
+            }
+            return;
+        }
+        bindings_exact_.emplace(rel, &it->second);
+        bindings_lower_[to_lower_ascii(rel)].push_back({&it->first, &it->second});
+    }
+
+private:
+    struct BindingRow {
+        const std::string* key = nullptr;
+        const SourceBinding* value = nullptr;
+    };
+    struct CustomRow {
+        const std::pair<std::string, std::string>* key = nullptr;
+        const CustomRepoEntry* value = nullptr;
+    };
+    struct TargetSetIndex {
+        std::unordered_set<std::string> exact;
+        std::unordered_map<std::string, std::vector<const std::string*>> lower;
+    };
+
+    static TargetSetIndex build_target_index(const std::set<std::string>& targets) {
+        TargetSetIndex index;
+        index.exact.reserve(targets.size());
+        index.lower.reserve(targets.size());
+        for (const auto& target : targets) {
+            index.exact.insert(target);
+            index.lower[to_lower_ascii(target)].push_back(&target);
+        }
+        return index;
+    }
+
+    static bool target_in(const TargetSetIndex& index, const std::string& rel, bool allow_case_fold) {
+        if (index.exact.contains(rel)) return true;
+        return allow_case_fold && index.lower.contains(to_lower_ascii(rel));
+    }
+
+    static std::vector<std::string> matching_target_keys(const TargetSetIndex& index, const std::string& rel,
+                                                         bool allow_case_fold) {
+        std::vector<std::string> keys;
+        if (!allow_case_fold) {
+            if (index.exact.contains(rel)) keys.push_back(rel);
+            return keys;
+        }
+        if (const auto rows = index.lower.find(to_lower_ascii(rel)); rows != index.lower.end()) {
+            keys.reserve(rows->second.size());
+            for (const auto* key : rows->second) keys.push_back(*key);
+        }
+        return keys;
+    }
+
+    static void erase_target_key(std::set<std::string>& targets, TargetSetIndex& index, const std::string& key) {
+        index.exact.erase(key);
+        if (const auto rows = index.lower.find(to_lower_ascii(key)); rows != index.lower.end()) {
+            std::erase_if(rows->second, [&](const std::string* row) { return *row == key; });
+            if (rows->second.empty()) index.lower.erase(rows);
+        }
+        targets.erase(key);
+    }
+
+    static void erase_target(std::set<std::string>& targets, TargetSetIndex& index, const std::string& rel,
+                             bool allow_case_fold) {
+        for (const auto& key : matching_target_keys(index, rel, allow_case_fold)) {
+            erase_target_key(targets, index, key);
+        }
+    }
+
+    static void insert_target_key(std::set<std::string>& targets, TargetSetIndex& index, const std::string& key) {
+        auto [it, inserted] = targets.insert(key);
+        if (!inserted) return;
+        index.exact.insert(key);
+        index.lower[to_lower_ascii(key)].push_back(&*it);
+    }
+
+    static std::string custom_exact_key(std::string_view rel, std::string_view repo_slug) {
+        std::string key = std::to_string(rel.size());
+        key.push_back(':');
+        key.append(rel);
+        key.push_back('\x1f');
+        key.append(repo_slug);
+        return key;
+    }
+
+    void erase_binding_key(SourceBindingStore& bindings, const std::string& key) {
+        bindings_exact_.erase(key);
+        if (const auto rows = bindings_lower_.find(to_lower_ascii(key)); rows != bindings_lower_.end()) {
+            std::erase_if(rows->second, [&](const auto& row) { return *row.key == key; });
+            if (rows->second.empty()) bindings_lower_.erase(rows);
+        }
+        bindings.entries.erase(key);
+    }
+
+    std::unordered_map<std::string, const SourceBinding*> bindings_exact_;
+    std::unordered_map<std::string, std::vector<BindingRow>> bindings_lower_;
+    TargetSetIndex unbound_;
+    TargetSetIndex manual_;
+    std::unordered_map<std::string, const CustomRepoEntry*> custom_exact_;
+    std::unordered_map<std::string, std::vector<CustomRow>> custom_lower_;
+};
+
 namespace {
 
 std::string format_rate_limit(const RateLimitInfo& rl) {
@@ -20,6 +293,14 @@ bool catalog_matches_repo(const CatalogPackageRecord& pkg, std::string_view repo
 bool custom_target_eligible(const RepositoryEntry& entry, std::string_view self) {
     return is_eligible_repo(entry.repo) && is_eligible_component(entry.canonical_target_rel) &&
            is_authorized_v1_nro_target(entry.canonical_target_rel, self);
+}
+
+template<typename Associative, typename KeyOf>
+std::size_t erase_case_folded_keys(Associative& entries, const std::string& rel, bool include_exact, KeyOf key_of) {
+    return std::erase_if(entries, [&](const auto& item) {
+        const auto& key = key_of(item);
+        return (include_exact || key != rel) && equal_ignore_ascii_case(key, rel);
+    });
 }
 
 const SourceBinding* find_binding_entry(const SourceBindingStore& store, const std::string& rel, bool allow_case_fold) {
@@ -43,7 +324,36 @@ bool target_in_set(const std::set<std::string>& targets, const std::string& rel,
 
 std::size_t erase_target_from_set(std::set<std::string>& targets, const std::string& rel, bool allow_case_fold) {
     if (!allow_case_fold) return targets.erase(rel);
-    return std::erase_if(targets, [&](const auto& k) { return equal_ignore_ascii_case(k, rel); });
+    return erase_case_folded_keys(targets, rel, true, [](const auto& key) -> const auto& { return key; });
+}
+
+using CustomRepoEntries = std::map<std::pair<std::string, std::string>, CustomRepoEntry>;
+
+bool rekey_custom_entries_to_target(CustomRepoEntries& entries, const std::string& rel) {
+    std::vector<CustomRepoEntry> rekeyed;
+    for (auto it = entries.begin(); it != entries.end();) {
+        if (it->first.first != rel && equal_ignore_ascii_case(it->first.first, rel)) {
+            CustomRepoEntry moved = std::move(it->second);
+            moved.canonical_target_rel = rel;
+            moved.id = rel;
+            moved.target = rel;
+            rekeyed.push_back(std::move(moved));
+            it = entries.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto& moved : rekeyed) entries.try_emplace({rel, moved.repo}, std::move(moved));
+    return !rekeyed.empty();
+}
+
+std::size_t erase_custom_entries_for_target(CustomRepoEntries& entries, const std::string& rel,
+                                            bool allow_case_fold) {
+    if (!allow_case_fold) {
+        return std::erase_if(entries, [&](const auto& item) { return item.first.first == rel; });
+    }
+    return erase_case_folded_keys(entries, rel, true,
+                                  [](const auto& item) -> const auto& { return item.first.first; });
 }
 
 auto find_custom_entry_it(auto& entries, const std::string& rel, std::string_view repo_slug, bool allow_case_fold) {
@@ -58,12 +368,6 @@ auto find_custom_entry_it(auto& entries, const std::string& rel, std::string_vie
         }
     }
     return match;
-}
-
-bool has_custom_entry_for_target(const CustomRepoStore& store, const std::string& rel, bool allow_case_fold) {
-    return std::ranges::any_of(store.entries, [&](const auto& item) {
-        return item.first.first == rel || (allow_case_fold && equal_ignore_ascii_case(item.first.first, rel));
-    });
 }
 
 const CatalogPackageRecord* find_unique_catalog_package_by_repo(const CatalogSnapshot* snapshot,
@@ -124,8 +428,9 @@ const CatalogSnapshot* SourceInventoryService::snapshot() const {
 bool SourceInventoryService::load_sources(std::string& error) {
     if (!bindings_.load(config_path("bindings.json"), error) ||
         !custom_repos_.load(config_path("custom_repos.json"), error)) return false;
+    CaseFoldCache case_cache;
     if (std::erase_if(custom_repos_.entries, [&](const auto& item) {
-            const bool fold = count_physical_case_matches(sdmc_root_, item.first.first) <= 1;
+            const bool fold = case_cache.allow_case_fold(sdmc_root_, item.first.first);
             return target_in_set(bindings_.unbound_targets, item.first.first, fold);
         }) != 0 && !custom_repos_.save(config_path("custom_repos.json"), error)) return false;
     std::error_code ec;
@@ -141,7 +446,7 @@ bool SourceInventoryService::load_sources(std::string& error) {
     bool bindings_changed = false;
     for (const auto& entry : entries) {
         const auto& rel = entry.canonical_target_rel;
-        const bool fold = count_physical_case_matches(sdmc_root_, rel) <= 1;
+        const bool fold = case_cache.allow_case_fold(sdmc_root_, rel);
         if (find_binding_entry(bindings_, rel, fold) != nullptr ||
             target_in_set(bindings_.unbound_targets, rel, fold)) continue;
         custom_changed |= custom_repos_.entries.try_emplace({rel, entry.repo}, entry).second;
@@ -160,31 +465,24 @@ bool SourceInventoryService::load_sources(std::string& error) {
            (!bindings_changed || bindings_.save(config_path("bindings.json"), error));
 }
 
-bool SourceInventoryService::set_binding(const SourceBinding& binding, const CustomRepoEntry* custom, std::string& error) {
+bool SourceInventoryService::set_binding(const SourceBinding& binding, const CustomRepoEntry* custom,
+                                         std::string& error,
+                                         CaseFoldCache* case_cache,
+                                         InventoryLookupIndex* lookup_index) {
     const auto& rel = binding.canonical_target_rel;
-    const bool fold = count_physical_case_matches(sdmc_root_, rel) <= 1;
-    {
+    const bool fold = case_cache ? case_cache->allow_case_fold(sdmc_root_, rel)
+                                 : count_physical_case_matches(sdmc_root_, rel) <= 1;
+    bool custom_rekey_needed = false;
+    if (fold) {
+        custom_rekey_needed = lookup_index ? lookup_index->has_custom_case_variant(rel)
+            : std::ranges::any_of(custom_repos_.entries, [&](const auto& item) {
+                return item.first.first != rel && equal_ignore_ascii_case(item.first.first, rel);
+            });
+    }
+    if (custom_rekey_needed || custom) {
         auto updated = custom_repos_;
         bool changed = false;
-        if (fold) {
-            std::vector<CustomRepoEntry> rekeyed;
-            for (auto it = updated.entries.begin(); it != updated.entries.end(); ) {
-                if (it->first.first != rel && equal_ignore_ascii_case(it->first.first, rel)) {
-                    CustomRepoEntry moved = std::move(it->second);
-                    moved.canonical_target_rel = rel;
-                    moved.id = rel;
-                    moved.target = rel;
-                    rekeyed.push_back(std::move(moved));
-                    it = updated.entries.erase(it);
-                    changed = true;
-                } else {
-                    ++it;
-                }
-            }
-            for (auto& moved : rekeyed) {
-                updated.entries.try_emplace({rel, moved.repo}, std::move(moved));
-            }
-        }
+        if (custom_rekey_needed) changed = rekey_custom_entries_to_target(updated.entries, rel);
         if (custom) {
             std::erase_if(updated.entries, [&](const auto& item) {
                 return item.first.first == rel && equal_ignore_ascii_case(item.first.second, custom->repo);
@@ -199,24 +497,43 @@ bool SourceInventoryService::set_binding(const SourceBinding& binding, const Cus
         if (changed) {
             if (!updated.save(config_path("custom_repos.json"), error)) return false;
             custom_repos_ = std::move(updated);
+            if (lookup_index) lookup_index->rebuild_custom(custom_repos_);
         }
     }
+
+    if (defer_binding_saves_) {
+        if (lookup_index) {
+            lookup_index->erase_unbound_target(bindings_.unbound_targets, rel, fold);
+            if (fold) {
+                lookup_index->erase_binding_case_variants(bindings_, rel);
+                lookup_index->canonicalize_manual_target(bindings_.manual_update_targets, rel);
+            }
+            lookup_index->upsert_binding(bindings_, rel, binding);
+        } else {
+            erase_target_from_set(bindings_.unbound_targets, rel, fold);
+            if (fold) {
+                erase_case_folded_keys(bindings_.entries, rel, false,
+                                       [](const auto& item) -> const auto& { return item.first; });
+                if (erase_target_from_set(bindings_.manual_update_targets, rel, true) != 0) {
+                    bindings_.manual_update_targets.insert(rel);
+                }
+            }
+            bindings_.entries.insert_or_assign(rel, binding);
+        }
+        bindings_dirty_ = true;
+        return true;
+    }
+
     auto updated = bindings_;
     erase_target_from_set(updated.unbound_targets, rel, fold);
     if (fold) {
-        std::erase_if(updated.entries, [&](const auto& item) {
-            return item.first != rel && equal_ignore_ascii_case(item.first, rel);
-        });
+        erase_case_folded_keys(updated.entries, rel, false,
+                               [](const auto& item) -> const auto& { return item.first; });
         if (erase_target_from_set(updated.manual_update_targets, rel, true) != 0) {
             updated.manual_update_targets.insert(rel);
         }
     }
     updated.entries.insert_or_assign(rel, binding);
-    if (defer_binding_saves_) {
-        bindings_ = std::move(updated);
-        bindings_dirty_ = true;
-        return true;
-    }
     if (!updated.save(config_path("bindings.json"), error)) return false;
     bindings_ = std::move(updated);
     return true;
@@ -272,14 +589,15 @@ void SourceInventoryService::handle_load_inventory() {
 SourceInventoryService::CustomResolution SourceInventoryService::resolve_custom_release(
     const LocalInventoryItem& local, const SourceBinding* binding, bool check_custom, bool force_refresh,
     bool user_manual, const CatalogManualUpdate* manual_policy, bool invalid_local, bool fold,
-    std::unordered_map<std::string, ReleaseFetchResult>& fetches, const ManagedAppStatus& base) {
+    std::unordered_map<std::string, ReleaseFetchResult>& fetches, const ManagedAppStatus& base,
+    const InventoryLookupIndex& lookup_index) {
     CustomResolution out;
     const auto& rel = local.entry.canonical_target_rel;
     if (invalid_local || !binding || binding->source_kind != SourceKind::CustomRepo) return out;
-    auto custom = find_custom_entry_it(custom_repos_.entries, rel, binding->repo_slug, fold);
-    if (custom == custom_repos_.entries.end()) return out;
+    const auto* custom_entry = lookup_index.find_custom(rel, binding->repo_slug, fold);
+    if (!custom_entry) return out;
     auto configured = local;
-    configured.entry = custom->second;
+    configured.entry = *custom_entry;
     configured.entry.canonical_target_rel = rel;
     configured.entry.id = rel;
     configured.entry.target = rel;
@@ -321,12 +639,16 @@ SourceInventoryService::CustomResolution SourceInventoryService::resolve_custom_
 
 const SourceBinding* SourceInventoryService::reconcile_binding_identity(
     const LocalInventoryItem& local, const SourceBinding* binding, bool invalid_local, bool fold,
-    const LocalIdentification& identified, const CustomResolution& custom, std::string& binding_error) {
+    const LocalIdentification& identified, const CustomResolution& custom, std::string& binding_error,
+    CaseFoldCache& case_cache,
+    InventoryLookupIndex& lookup_index) {
     const auto& rel = local.entry.canonical_target_rel;
-    if (!binding && !target_in_set(bindings_.unbound_targets, rel, fold) &&
+    if (!binding && !lookup_index.target_in_unbound(rel, fold) &&
         identified.level == IdentificationLevel::ExactSha256 && identified.candidates.size() == 1) {
         const auto exact = make_catalog_binding(local, identified.candidates.front());
-        if (set_binding(exact, nullptr, binding_error)) binding = find_binding_entry(bindings_, rel, fold);
+        if (set_binding(exact, nullptr, binding_error, &case_cache, &lookup_index)) {
+            binding = lookup_index.find_binding(rel, fold);
+        }
     }
 
     if (!invalid_local && binding && local.installed) {
@@ -341,7 +663,9 @@ const SourceBinding* SourceInventoryService::reconcile_binding_identity(
             auto updated = *binding;
             updated.canonical_target_rel = rel;
             updated.reconfirmation_required = true;
-            if (set_binding(updated, nullptr, binding_error)) binding = find_binding_entry(bindings_, rel, fold);
+            if (set_binding(updated, nullptr, binding_error, &case_cache, &lookup_index)) {
+                binding = lookup_index.find_binding(rel, fold);
+            }
         } else if (!identified.identity_conflict && matches_verified_bound &&
                    (binding->reconfirmation_required || binding->confirmed_local_sha256 != local.disk_sha256 ||
                     binding->source_switched_pending_install)) {
@@ -350,7 +674,9 @@ const SourceBinding* SourceInventoryService::reconcile_binding_identity(
             updated.reconfirmation_required = false;
             updated.source_switched_pending_install = false;
             updated.confirmed_local_sha256 = local.disk_sha256;
-            if (set_binding(updated, nullptr, binding_error)) binding = find_binding_entry(bindings_, rel, fold);
+            if (set_binding(updated, nullptr, binding_error, &case_cache, &lookup_index)) {
+                binding = lookup_index.find_binding(rel, fold);
+            }
         }
     }
     return binding;
@@ -360,7 +686,8 @@ void SourceInventoryService::finalize_app_status(ManagedAppStatus& app, const Lo
                                                  const SourceBinding* binding, bool fold,
                                                  bool user_manual, const CatalogManualUpdate* manual_policy,
                                                  const LocalIdentification& identified, CustomResolution& custom,
-                                                 const std::string& binding_error) {
+                                                 const std::string& binding_error,
+                                                 const InventoryLookupIndex& lookup_index) {
     const auto& rel = local.entry.canonical_target_rel;
     if (app.unauthorized_target || !is_eligible_component(rel)) {
         app.catalog_status = CatalogAppStatus::UnsupportedPackageOrAsset;
@@ -424,8 +751,8 @@ void SourceInventoryService::finalize_app_status(ManagedAppStatus& app, const Lo
             app.explicit_install_confirmation = true;
         }
     }
-    app.has_custom_source = !target_in_set(bindings_.unbound_targets, rel, fold) &&
-                            has_custom_entry_for_target(custom_repos_, rel, fold);
+    app.has_custom_source = !lookup_index.target_in_unbound(rel, fold) &&
+                            lookup_index.has_custom_target(rel, fold);
     app.identification_level = identified.level;
     app.catalog_candidates = std::move(identified.candidates);
     app.identity_conflict = identified.identity_conflict;
@@ -446,10 +773,12 @@ void SourceInventoryService::finalize_app_status(ManagedAppStatus& app, const Lo
 
 ManagedAppStatus SourceInventoryService::plan_app(
     const LocalInventoryItem& local, bool check_custom, bool force_refresh,
-    std::unordered_map<std::string, ReleaseFetchResult>& fetches) {
+    std::unordered_map<std::string, ReleaseFetchResult>& fetches,
+    CaseFoldCache& case_cache,
+    InventoryLookupIndex& lookup_index) {
     const auto& rel = local.entry.canonical_target_rel;
-    const bool fold = count_physical_case_matches(sdmc_root_, rel) <= 1;
-    const SourceBinding* binding = find_binding_entry(bindings_, rel, fold);
+    const bool fold = case_cache.allow_case_fold(sdmc_root_, rel);
+    const SourceBinding* binding = lookup_index.find_binding(rel, fold);
 
     ManagedAppStatus app;
     app.local = local;
@@ -461,30 +790,33 @@ ManagedAppStatus SourceInventoryService::plan_app(
         (local.installed && (!local.nro.valid_nro || local.disk_sha256.empty() ||
                              local.nro.platform != NroPlatformTarget::Switch2 || !local.nro.valid_nacp));
 
-    const bool user_manual = target_in_set(bindings_.manual_update_targets, rel, fold);
+    const bool user_manual = lookup_index.target_in_manual(rel, fold);
     const auto* manual_policy = find_manual_update(snapshot(), rel, binding ? binding->repo_slug : std::string_view{},
                                                    binding ? binding->github_repo_id : 0);
     auto custom = resolve_custom_release(local, binding, check_custom, force_refresh, user_manual, manual_policy,
-                                         invalid_local, fold, fetches, app);
+                                         invalid_local, fold, fetches, app, lookup_index);
     auto identified = identify_local_app(local, snapshot(), binding, custom.verified_nro_sha256);
     std::string binding_error;
-    binding = reconcile_binding_identity(local, binding, invalid_local, fold, identified, custom, binding_error);
+    binding = reconcile_binding_identity(local, binding, invalid_local, fold, identified, custom, binding_error,
+                                         case_cache, lookup_index);
     finalize_app_status(app, local, binding, fold, user_manual, manual_policy, identified, custom,
-                        binding_error);
+                        binding_error, lookup_index);
     return app;
 }
 
-std::shared_ptr<const DecodedIcon> SourceInventoryService::decode_icon_cached(
-    const LocalInventoryItem& local, std::map<std::pair<std::string, std::string>, bool>& live_keys) {
+std::shared_ptr<const DecodedIcon> SourceInventoryService::decode_icon_cached(const LocalInventoryItem& local) {
     if (!icon_decoder_ || !local.installed || !local.nro.valid_aset || local.nro.icon_size == 0) return nullptr;
-    const auto key = std::make_pair(local.entry.canonical_target_rel, local.disk_sha256);
-    live_keys.emplace(key, true);
-    if (const auto it = icon_cache_.find(key); it != icon_cache_.end()) return it->second;
+    std::string key = local.entry.canonical_target_rel;
+    key.push_back('\x1f');
+    key += local.disk_sha256;
+    auto [it, inserted] = icon_cache_.try_emplace(std::move(key));
+    it->second.generation = icon_generation_;
+    if (!inserted) return it->second.icon;
     std::shared_ptr<const DecodedIcon> icon;
     std::vector<std::uint8_t> jpeg;
     const auto path = resolve_sdmc_path(local.entry.canonical_target_rel, sdmc_root_);
     if (read_nro_icon_bytes(path, local.nro, jpeg)) icon = icon_decoder_(jpeg);
-    icon_cache_.emplace(key, icon);
+    it->second.icon = icon;
     return icon;
 }
 
@@ -509,20 +841,22 @@ void SourceInventoryService::rebuild_inventory(bool check_custom, bool force_ref
                                                      force_rehash, scan_progress);
     apps_.clear();
     icons_.clear();
+    apps_.reserve(inventory.size());
+    icons_.reserve(inventory.size());
+    ++icon_generation_;
+    CaseFoldCache case_cache;
+    InventoryLookupIndex lookup_index(bindings_, custom_repos_);
     std::unordered_map<std::string, ReleaseFetchResult> fetches;
-    std::map<std::pair<std::string, std::string>, bool> live_icon_keys;
-    const std::size_t custom_case_matches = custom_target.empty() ? 0 :
-        count_physical_case_matches(sdmc_root_, custom_target);
+    const bool custom_fold = !custom_target.empty() && case_cache.allow_case_fold(sdmc_root_, custom_target);
     const bool prev_defer = defer_binding_saves_;
     defer_binding_saves_ = true;
     if (report_loading) report_progress(inventory.size(), inventory.size(), "Preparing app list");
     for (const auto& local : inventory) {
-        const bool fold_check = !custom_target.empty() && custom_case_matches <= 1;
         const bool check = check_custom && (custom_target.empty() ||
             local.entry.canonical_target_rel == custom_target ||
-            (fold_check && equal_ignore_ascii_case(local.entry.canonical_target_rel, custom_target)));
-        apps_.push_back(plan_app(local, check, force_refresh, fetches));
-        icons_.push_back(decode_icon_cached(local, live_icon_keys));
+            (custom_fold && equal_ignore_ascii_case(local.entry.canonical_target_rel, custom_target)));
+        apps_.push_back(plan_app(local, check, force_refresh, fetches, case_cache, lookup_index));
+        icons_.push_back(decode_icon_cached(local));
         if (report_loading) {
             report_progress(inventory.size() + icons_.size(), inventory.size(), "Preparing app list");
         }
@@ -533,7 +867,7 @@ void SourceInventoryService::rebuild_inventory(bool check_custom, bool force_ref
         (void)flush_bindings(error);
     }
     for (auto it = icon_cache_.begin(); it != icon_cache_.end();) {
-        if (!live_icon_keys.contains(it->first)) it = icon_cache_.erase(it);
+        if (it->second.generation != icon_generation_) it = icon_cache_.erase(it);
         else ++it;
     }
 }
@@ -747,9 +1081,8 @@ void SourceInventoryService::handle_edit_source(SourceAction action, std::size_t
     } else if (unbind && (app.binding || app.has_custom_source)) {
         auto bindings = bindings_;
         if (fold) {
-            std::erase_if(bindings.entries, [&](const auto& item) {
-                return equal_ignore_ascii_case(item.first, rel);
-            });
+            erase_case_folded_keys(bindings.entries, rel, true,
+                                   [](const auto& item) -> const auto& { return item.first; });
             erase_target_from_set(bindings.unbound_targets, rel, true);
         } else {
             bindings.entries.erase(rel);
@@ -757,9 +1090,8 @@ void SourceInventoryService::handle_edit_source(SourceAction action, std::size_t
         bindings.unbound_targets.insert(rel);
         if (bindings.save(config_path("bindings.json"), error)) {
             bindings_ = std::move(bindings);
-            if (std::erase_if(definitions.entries, [&](const auto& item) {
-                    return item.first.first == rel || (fold && equal_ignore_ascii_case(item.first.first, rel));
-                }) == 0 || definitions.save(config_path("custom_repos.json"), error)) {
+            if (erase_custom_entries_for_target(definitions.entries, rel, fold) == 0 ||
+                definitions.save(config_path("custom_repos.json"), error)) {
                 custom_repos_ = std::move(definitions);
                 message = "Source removed";
             }

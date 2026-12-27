@@ -142,6 +142,43 @@ void run_shell_scenario(LifecyclePlatform::Scenario sc) {
     std::filesystem::remove_all(tmp);
 }
 
+void test_poll_events_appends_and_drains() {
+    const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "kaiupdater_test_poll_events";
+    std::filesystem::remove_all(tmp);
+    const std::filesystem::path sdmc = tmp / "sdmc";
+    std::filesystem::create_directories(sdmc / "config/kaiupdater");
+
+    LifecycleHttpClient http;
+    kaiupdater::AsyncWorker worker(http, sdmc);
+    worker.start_load_inventory();
+    kaiupdater::WorkerEvent sentinel;
+    sentinel.kind = kaiupdater::WorkerEvent::Kind::BatchFinished;
+    sentinel.text = "sentinel";
+    std::vector<kaiupdater::WorkerEvent> events{sentinel};
+    bool loaded = false;
+    for (int i = 0; i < 1000 && !loaded; ++i) {
+        worker.poll_events(events);
+        for (const auto& event : events) {
+            if (event.kind == kaiupdater::WorkerEvent::Kind::InventoryLoaded) {
+                loaded = true;
+                break;
+            }
+        }
+        if (!loaded) std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    const auto completed_count = events.size();
+    for (int i = 0; i < 3; ++i) {
+        worker.poll_events(events);
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+    worker.shutdown();
+    assert(loaded);
+    assert(events.front().text == "sentinel");
+    assert(completed_count > 1);
+    assert(events.size() == completed_count);
+    std::filesystem::remove_all(tmp);
+}
+
 void test_concurrent_worker_stress() {
     const std::filesystem::path tmp = std::filesystem::temp_directory_path() / "kaiupdater_test_tsan";
     std::filesystem::remove_all(tmp);
@@ -172,6 +209,7 @@ int main() {
     run_shell_scenario(LifecyclePlatform::Scenario::UserPlus);
     run_shell_scenario(LifecyclePlatform::Scenario::AppletExit);
     run_shell_scenario(LifecyclePlatform::Scenario::InitDisplayFails);
+    test_poll_events_appends_and_drains();
     test_concurrent_worker_stress();
     return 0;
 }

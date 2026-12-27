@@ -1070,6 +1070,69 @@ Bytes nro_platform(std::string_view version, std::uint32_t platform_code,
     return bytes;
 }
 
+void test_case_variant_rekey_during_rebuild() {
+    Scratch sd;
+    constexpr auto old_rel = "switch/ReKey/ReKey.nro";
+    constexpr auto new_rel = "switch/rekey/rekey.nro";
+    const auto contents = nro("1.0", "ReKey", "Dev");
+    const auto digest = sha256_hex(contents);
+    put(sd.root / new_rel, contents);
+    Package pkg{"rekey", "team/rekey", 55, digest, contents.size(), "1.0"};
+    const auto catalog_json = catalog({pkg});
+    put(sd.config("catalog_v1.json"), catalog_json);
+    Http http;
+    http.snapshot = catalog_json;
+
+    SourceBindingStore bindings;
+    SourceBinding binding;
+    binding.canonical_target_rel = old_rel;
+    binding.source_kind = SourceKind::CatalogPackage;
+    binding.package_id = pkg.id;
+    binding.github_repo_id = pkg.repo_id;
+    binding.repo_slug = pkg.repo;
+    binding.confirmed = true;
+    bindings.entries.emplace(old_rel, binding);
+    bindings.manual_update_targets.insert(old_rel);
+    std::string error;
+    assert(bindings.save(sd.config("bindings.json"), error));
+
+    CustomRepoStore custom;
+    CustomRepoEntry entry;
+    entry.id = old_rel;
+    entry.name = "ReKey";
+    entry.repo = "team/rekey-custom";
+    entry.asset = "ReKey.nro";
+    entry.type = PackageType::Nro;
+    entry.target = old_rel;
+    entry.canonical_target_rel = old_rel;
+    custom.entries.emplace(std::make_pair(std::string(old_rel), entry.repo), entry);
+    assert(custom.save(sd.config("custom_repos.json"), error));
+
+    AsyncWorker worker(http, sd.root);
+    worker.start_load_inventory();
+    const auto loaded = await(worker, Kind::InventoryLoaded);
+    assert(loaded.apps.size() == 1);
+    const auto& row = loaded.apps[0];
+    assert(row.binding && row.binding->canonical_target_rel == new_rel);
+    assert(row.binding->confirmed_local_sha256 == digest);
+    assert(row.manual_update_by_user);
+    assert(row.has_custom_source);
+
+    SourceBindingStore persisted_bindings;
+    assert(persisted_bindings.load(sd.config("bindings.json"), error));
+    assert(!persisted_bindings.entries.contains(old_rel));
+    assert(persisted_bindings.entries.contains(new_rel));
+    assert(persisted_bindings.entries.at(new_rel).confirmed_local_sha256 == digest);
+    assert(!persisted_bindings.manual_update_targets.contains(old_rel));
+    assert(persisted_bindings.manual_update_targets.contains(new_rel));
+
+    CustomRepoStore persisted_custom;
+    assert(persisted_custom.load(sd.config("custom_repos.json"), error));
+    assert(persisted_custom.entries.size() == 1);
+    assert(persisted_custom.entries.begin()->first.first == new_rel);
+    assert(persisted_custom.entries.begin()->second.canonical_target_rel == new_rel);
+}
+
 void test_case_equivalent_kai_app_identity() {
     Scratch sd;
     constexpr auto old_rel = "switch/KaiLocale/KaiLocale.nro";
@@ -1305,6 +1368,7 @@ void test_wiliwili_real_path_change_and_platform_guard() {
 int main() {
     test_discovery_and_hash_cache();
     test_manual_updates();
+    test_case_variant_rekey_during_rebuild();
     test_case_equivalent_kai_app_identity();
     test_wiliwili_real_path_change_and_platform_guard();
     test_legacy_migration();
