@@ -1,3 +1,9 @@
+#ifdef __SWITCH2__
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+#endif
+
 #include "kaiupdater/zip_nro_extractor.hpp"
 
 #include <cerrno>
