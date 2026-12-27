@@ -922,14 +922,19 @@ void FramebufferRenderer::render_list(const RenderSurface& s,
         }
 
         int right_edge = r.x + r.w - sc(30);
+        const bool up_to_date = row.status == UpdateStatus::UpToDate &&
+            (!row.catalog_status || *row.catalog_status == CatalogAppStatus::UpToDate);
         if (row.status == UpdateStatus::UpToDate) {
             const int check = sc(30);
             draw_check_mark(s, right_edge - check, r.y + (r.h - check) / 2, check, pal.accent);
             right_edge -= check + sc(18);
         }
-        const char* label = row.catalog_status ? catalog_app_status_label(*row.catalog_status) : update_status_label(row.status);
-        const int label_w = measure_text_width(label, small_px);
-        draw_text(s, right_edge - label_w, centered_baseline(r.y, r.h, small_px), small_px, label, status_color(row.status, pal));
+        const char* label = up_to_date ? "" :
+            row.catalog_status ? catalog_app_status_label(*row.catalog_status) : update_status_label(row.status);
+        const int label_w = up_to_date ? 0 : measure_text_width(label, small_px);
+        if (!up_to_date) {
+            draw_text(s, right_edge - label_w, centered_baseline(r.y, r.h, small_px), small_px, label, status_color(row.status, pal));
+        }
 
         const int text_x = icon_rect.x + icon_sz + sc(28);
         const int text_w = std::max(sc(160), right_edge - label_w - sc(32) - text_x);

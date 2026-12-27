@@ -786,7 +786,7 @@ void UpdaterController::confirm_pending_action() {
     view_.progress_step = 1;
     view_.progress_steps = pending_indices_.size();
     view_.modal_title = "Preparing download...";
-    view_.modal_body = "Starting download...";
+    view_.modal_body = "Step 1/" + std::to_string(view_.progress_steps);
     if (pending_action_ == PendingAction::BatchInstall) worker_.start_batch_install(pending_indices_);
     else worker_.start_install_indices(pending_indices_);
     pending_action_ = PendingAction::None;

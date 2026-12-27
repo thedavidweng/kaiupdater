@@ -90,7 +90,7 @@ The list still uses the installer's status, with a catalog-specific line in the 
 
 | Label | Meaning |
 |---|---|
-| **Up To Date** | The installed NACP version matches the catalog or release. **A** opens Release Notes. |
+| Check mark, no label | Up to date: the installed NACP version matches the catalog or release. **A** opens Release Notes. |
 | **Update Available** | A newer release exists. Eligible for **Y** when the source is confirmed, the asset is verified, and catalog plus package metadata are inside 72 hours of the HTTPS `Date`. |
 | **Not Installed** | The target file does not exist yet. Installed separately, not by **Y**. |
 | **Asset Changed** | Same NACP version, different bytes. **A** offers Reinstall Latest and defaults to Cancel. |
