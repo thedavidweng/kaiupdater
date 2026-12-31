@@ -35,6 +35,7 @@ jobs:
         uses: thedavidweng/.github/changes@205dc855d06e1dde491eb50989986c2417e95ca9 # v1.3.0
         with:
           full-paths: '^(Makefile|scripts/|UPSTREAM\.json$)'
+          code-paths: '^THIRD_PARTY_NOTICES\.md$'
 
   host-tests:
     needs: changes
