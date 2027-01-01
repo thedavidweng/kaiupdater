@@ -32,7 +32,7 @@ jobs:
           fetch-depth: 2
           persist-credentials: false
       - id: changes
-        uses: thedavidweng/.github/changes@205dc855d06e1dde491eb50989986c2417e95ca9 # v1.3.0
+        uses: thedavidweng/.github/changes@d6fb41291df3bed93a6510b3a612c58a04730caf # v1.3.2
         with:
           full-paths: '^(Makefile|scripts/|UPSTREAM\.json$)'
           code-paths: '^THIRD_PARTY_NOTICES\.md$'
@@ -108,6 +108,21 @@ jobs:
             dist/debug/
           retention-days: 14
 
+  # The one required check for branch protection.
+  ci-gate:
+    name: CI Gate
+    if: always()
+    needs: [changes, host-tests, switch2-release-audit]
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - name: Require every job that ran to succeed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          for result in $RESULTS; do [ "$result" = success ] || [ "$result" = skipped ] || exit 1; done
+
   report:
     needs: [changes, host-tests, switch2-release-audit]
     if: ${{ always() && github.event_name == 'schedule' }}
@@ -117,6 +132,6 @@ jobs:
       actions: read # Find the last scheduled run that passed.
       issues: write # Open and close the failure issue.
     steps:
-      - uses: thedavidweng/.github/full-run-report@205dc855d06e1dde491eb50989986c2417e95ca9 # v1.3.0
+      - uses: thedavidweng/.github/full-run-report@d6fb41291df3bed93a6510b3a612c58a04730caf # v1.3.2
         with:
           needs: ${{ toJSON(needs) }}
